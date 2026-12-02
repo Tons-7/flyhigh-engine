@@ -5,6 +5,16 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Cuts and flashes are told from fast motion by movement. The classifier compared two frames cell by cell, and a thrown
+  character, a blade, a zoom or a pan differs there as much as a cut or a flash does; rules on the pairs before made up
+  for some of it. A pair that changed is now searched for movement on the GPU: what moves is found again in the other
+  frame, together with its neighbourhood. On two 24 fps anime episodes (34,000 pairs each) the pairs shown without
+  in-betweens as cuts and flashes go from 2725 to 951 and from 1121 to 490; samples of what is left, checked by eye,
+  were mostly cuts, flashes and drawings that leap. Fades keep their in-betweens. 0.5 ms per searched 1080p pair,
+  readback included (RTX 5080 laptop).
+
 ## [0.6.0] - 2026-11-29
 
 ### Changed

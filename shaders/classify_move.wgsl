@@ -1,0 +1,64 @@
+// Where each 8 x 6 tile of one frame is found in the other: the best of 33 x 25 shifts (a sixth of the width, over a
+// fifth of the height), by the sum of absolute rgb differences. The two directions of the pair are two layers of tiles.
+// The shift's length costs a little, so a flat tile stays where it is.
+struct Par { gw: u32, gh: u32, floor: u32, _b: u32 };
+@group(0) @binding(0) var<storage, read_write> stats: array<atomic<u32>, 7>;
+@group(0) @binding(1) var<storage, read> cells: array<u32>;
+@group(0) @binding(2) var<storage, read_write> tiles: array<u32>;
+@group(0) @binding(3) var<uniform> pp: Par;
+
+const W = 96;
+const H = 54;
+const TILES_X = 12;
+const TILES_Y = 9;
+const RX = 16;
+const RY = 12;
+const SPAN = 33;
+const SHIFTS = 825;
+// Levels over the 144 samples of a tile: the length of a shift (per cell), a changed tile, a tile found nowhere.
+const LENGTH = 6.0;
+const CHANGED = 1152u;
+const LOST = 1728u;
+
+var<workgroup> best: atomic<u32>;
+var<workgroup> still: atomic<u32>;
+var<workgroup> skip: u32;
+
+fn cell(layer: i32, x: i32, y: i32) -> vec3<f32> {
+    return unpack4x8unorm(cells[(layer * H + y) * W + x]).rgb * 255.0;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    if (lane == 0u) { skip = u32(atomicLoad(&stats[0]) < pp.floor); }
+    if (workgroupUniformLoad(&skip) != 0u) { return; }
+    let layer = i32(wg.z);
+    let x0 = i32(wg.x) * 8;
+    let y0 = i32(wg.y) * 6;
+    for (var s = i32(lane); s < SHIFTS; s += 64) {
+        let dx = s % SPAN - RX;
+        let dy = s / SPAN - RY;
+        if (x0 + dx < 0 || y0 + dy < 0 || x0 + dx + 8 > W || y0 + dy + 6 > H) { continue; }
+        var sum = 0.0;
+        for (var i = 0; i < 48; i++) {
+            let x = x0 + i % 8;
+            let y = y0 + i / 8;
+            let d = abs(cell(layer, x + dx, y + dy) - cell(1 - layer, x, y));
+            sum += d.r + d.g + d.b;
+        }
+        if (dx == 0 && dy == 0) { atomicStore(&still, u32(sum)); }
+        let cost = u32(sum + LENGTH * f32(abs(dx) + abs(dy)));
+        atomicMax(&best, ((65535u - cost) << 10u) | u32(SHIFTS - s));
+    }
+    workgroupBarrier();
+    if (lane == 0u) {
+        let found = atomicLoad(&best);
+        let s = SHIFTS - i32(found & 1023u);
+        let dx = s % SPAN - RX;
+        let dy = s / SPAN - RY;
+        let error = 65535u - (found >> 10u) - u32(LENGTH) * u32(abs(dx) + abs(dy));
+        let lost = select(0u, 0x80000000u, error > LOST);
+        let changed = select(0u, 0x40000000u, atomicLoad(&still) > CHANGED);
+        tiles[(layer * TILES_Y + i32(wg.y)) * TILES_X + i32(wg.x)] = lost | changed | u32((dy + RY) * 64 + dx + RX);
+    }
+}

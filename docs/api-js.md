@@ -78,7 +78,7 @@ stream.warmUp(); await device.queue.onSubmittedWorkDone();
 // per video frame (requestVideoFrameCallback):
 const slot = stream.nextInput(slotsStillShown);                     // the ring slot to write into
 stream.pushVideo(slot, video);
-const c = await stream.classify(previousSlot, slot);                // { kind: 'motion' | 'cut' | 'hold', mean, max, black, motion }
+const c = await stream.classify(previousSlot, slot);                // { kind: 'motion' | 'cut' | 'hold', mean, max, black, motion, lost, astray }
 const flush = pacer.sourceFrame(now, { id: slot, pts_ms: metadata.mediaTime * 1000, kind: c.kind, motion: c.motion });
 // generate `flush` first (mids of the previous pair), then:
 const p = stream.push(slot, metadata.mediaTime * 1000);            // { ready, baseSlot, statsPending, startPts, endPts }

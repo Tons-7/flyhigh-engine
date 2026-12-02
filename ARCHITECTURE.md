@@ -123,10 +123,14 @@ look like.
 - **Video.** One source frame of lookahead: `push` runs the pair in the "next" context and the interval returned is
   the one that started two frames back. Cadence re-timing needs it; the statistics of the newest pair come back
   asynchronously (`stats_pending`). Three rotating pair contexts.
-- **Classification.** The two frames are sampled on a 48 x 27 grid (`classify.wgsl`); a mean per-channel difference
-  above `scene_cut.threshold` is a cut when the moving pair before it differed by less than half the threshold (a fast
-  camera move is a run of large differences, a cut a lone spike after a calm pair), a mean below `held_frames.mean` with
-  every cell below `held_frames.max` is a hold, anything else motion. With held frames on and no cadence re-timing, a
+- **Classification.** The two frames are sampled on a 48 x 27 grid (`classify.wgsl`); a mean below `held_frames.mean`
+  with every cell below `held_frames.max` is a hold. How much two frames differ does not tell a cut from fast motion, so
+  a pair that changed enough is searched for movement: both frames averaged on a 96 x 54 grid (`classify_cells.wgsl`),
+  each 8 x 6 tile of one found in the other within a sixth of the width and over a fifth of the height, both ways
+  (`classify_move.wgsl`), then the tiles found nowhere and the changed tiles that moved unlike every neighbour counted
+  (`classify_sum.wgsl`). A pair above `scene_cut.threshold` is a cut when many of its tiles are both lost and astray. A
+  step that takes the whole frame one way in brightness is a flash, shown without in-betweens, unless the step before
+  went the same way, which is a fade. Anything else is motion. With held frames on and no cadence re-timing, a
   moving pair right after a held one is reported as a cut: a change after a held frame is animation on twos or threes,
   shown as drawn. The readback is asynchronous (three may be in flight; beyond that the pair counts as motion) and lands
   before the interval's first mid is due. The mean cell difference in 0..765 units is the motion statistic the Pacer's
