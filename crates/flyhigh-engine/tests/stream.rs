@@ -12,7 +12,13 @@ const H: u32 = 192;
 
 #[test]
 fn classification_thresholds_are_pure() {
-    let th = Thresholds { cut_mean: Some(0.08), hold_mean: Some(0.0033), hold_max: 0.06, step_after_hold: true };
+    let th = Thresholds {
+        cut_mean: Some(0.08),
+        hold_mean: Some(0.0033),
+        hold_max: 0.06,
+        step_after_hold: true,
+        burst: true,
+    };
     let cells = GRID.0 * GRID.1;
     let identical = Classification::from_stats(0, 0, cells, &th);
     assert_eq!((identical.kind, identical.black), (IntervalKind::Hold, true));
@@ -23,7 +29,7 @@ fn classification_thresholds_are_pure() {
     assert!((motion.motion - 20.0).abs() < 0.01, "the Pacer's motion units are the mean cell difference");
     let noise = Classification::from_stats(cells, 30, cells, &th);
     assert_eq!(noise.kind, IntervalKind::Hold, "codec noise on a held frame stays a hold");
-    let off = Thresholds { cut_mean: None, hold_mean: None, hold_max: 0.0, step_after_hold: false };
+    let off = Thresholds { cut_mean: None, hold_mean: None, hold_max: 0.0, step_after_hold: false, burst: false };
     assert_eq!(Classification::from_stats(cells * 765, 765, cells, &off).kind, IntervalKind::Motion);
     // a large difference is a cut only when the tiles are found nowhere in the other frame and scatter all over it
     let moved = |lost, astray| Movement { lost, astray, tile_luma: 80, gained: 12.0, darkened: 10.0 };
@@ -65,6 +71,29 @@ fn classification_thresholds_are_pure() {
     assert_eq!(step.with_movement(&Movement { lost: 0.1, ..flash }, &none, &th).kind, IntervalKind::Motion);
     assert_eq!(step.with_movement(&Movement { tile_luma: 16, ..flash }, &none, &th).kind, IntervalKind::Motion);
     assert_eq!(step.with_movement(&flash, &none, &off).kind, IntervalKind::Motion);
+    // lightning redrawn in every frame looks like a cut every other pair: after two such pairs the shot is a burst
+    let bolt = moved(0.7, 0.6);
+    let first = cut.with_movement(&bolt, &none, &th);
+    assert_eq!(first.kind, IntervalKind::Cut, "the first is a cut");
+    let one = none.then(&first, &bolt).then(&motion, &moved(0.1, 0.1));
+    let second = cut.with_movement(&bolt, &one, &th);
+    assert_eq!(second.kind, IntervalKind::Cut, "a second is too");
+    let burst = one.then(&second, &bolt);
+    let third = cut.with_movement(&bolt, &burst, &th);
+    assert_eq!(third.kind, IntervalKind::Motion, "then the shot is smoothed throughout");
+    assert!(third.sudden, "and still counts towards the burst");
+    let realtime = Thresholds { burst: false, ..th };
+    assert_eq!(cut.with_movement(&bolt, &burst, &realtime).kind, IntervalKind::Cut, "realtime capture has no bursts");
+    assert_eq!(cut.with_movement(&moved(0.9, 0.7), &burst, &th).kind, IntervalKind::Cut, "a new picture still cuts");
+    let calm = (0..8).fold(burst.then(&third, &bolt), |b, _| b.then(&motion, &moved(0.1, 0.1)));
+    assert_eq!(cut.with_movement(&bolt, &calm, &th).kind, IntervalKind::Cut, "the burst is over");
+    let after = step.with_movement(&clear, &lit, &th);
+    let flashed = lit.then(&after, &clear);
+    assert_eq!(
+        cut.with_movement(&moved(0.6, 0.65), &flashed, &th).kind,
+        IntervalKind::Cut,
+        "a flash is one run, not a burst"
+    );
     // a change after a held frame is animation on twos or threes: shown as drawn, not interpolated
     assert_eq!(motion.after_hold(true, &th).kind, IntervalKind::Cut);
     assert_eq!(motion.after_hold(false, &th).kind, IntervalKind::Motion);

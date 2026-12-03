@@ -14,6 +14,21 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   in-betweens as cuts and flashes go from 2725 to 951 and from 1121 to 490; samples of what is left, checked by eye,
   were mostly cuts, flashes and drawings that leap. Fades keep their in-betweens. 0.5 ms per searched 1080p pair,
   readback included (RTX 5080 laptop).
+- Effects redrawn in every frame (lightning, fire, fist barrages, speed lines) no longer judder. They pass the cut test
+  in one pair out of two or three, and each such pair was shown as drawn in the middle of an interpolated shot: at
+  120 fps five pictures, then one. Once two separate runs of such pairs fall within eight pairs, the shot is a burst
+  and only a pair that keeps almost nothing of the frame before (lost 0.85) is still a cut; a flash and the frame after
+  it are one run. On four 24-minute episodes of two series the bursts smooth 80, 12, 119 and 25 pairs of 34,000;
+  samples checked by eye were mostly effects, with a few real cuts of a fast montage among them. Video mode only:
+  the rule counts pairs and was tuned at 24 fps, so realtime capture keeps every cut.
+- `nearest_source` works in video mode too. On anime it turns what the network cannot follow (redrawn effects, and cuts
+  the classifier took as motion) into a clean step to the nearer real frame instead of a crossfade of two misplaced
+  copies. Still off by default; video players that use it get the cuts a burst smooths back as cuts.
+
+### Added
+
+- `flyhigh-dev classify`: every pair of a video through the Stream's classifier at the source's size, one JSON line per
+  pair with its time in the file, to measure the cut and burst rules on whole episodes.
 
 ## [0.6.0] - 2026-11-29
 

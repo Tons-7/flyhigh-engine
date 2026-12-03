@@ -87,7 +87,9 @@ pub struct StreamOptions {
     pub cadence: bool,
     /// A pair whose mean per-channel difference on a 48 x 27 grid is above the threshold is a cut when a movement search
     /// does not find its tiles in the other frame, and a step of the whole frame's brightness is a flash. The player
-    /// shows source frames across these transitions. Off disables both checks.
+    /// shows source frames across these transitions, except inside a burst of them in video mode (effects redrawn in
+    /// every frame), where only a pair that keeps almost nothing of the frame before is still a cut: a real cut there is
+    /// interpolated, as a clean step with `nearest_source`, else as a blend. Off disables both checks.
     #[option(values = "off, or a threshold 0 to 1", c = "scene_cut (threshold, 0 = off)")]
     pub scene_cut: Option<SceneCut>,
     /// A pair whose mean difference is below `mean` and whose most different cell is below `max` is a held frame: shown
@@ -236,6 +238,7 @@ impl Stream {
                     hold_max: opts.held_frames.map_or(0.0, |h| h.max),
                     // cadence re-timing spreads such a change over the frames it was held for, and needs it as motion
                     step_after_hold: opts.held_frames.is_some() && !opts.cadence,
+                    burst: opts.mode == Mode::Video,
                 },
             )
         });

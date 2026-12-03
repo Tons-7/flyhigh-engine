@@ -130,7 +130,9 @@ look like.
   (`classify_move.wgsl`), then the tiles found nowhere and the changed tiles that moved unlike every neighbour counted
   (`classify_sum.wgsl`). A pair above `scene_cut.threshold` is a cut when many of its tiles are both lost and astray. A
   step that takes the whole frame one way in brightness is a flash, shown without in-betweens, unless the step before
-  went the same way, which is a fade. Anything else is motion. With held frames on and no cadence re-timing, a
+  went the same way, which is a fade. In video mode, two or more separate runs of cuts and flashes within the last
+  eight pairs make a burst (effects redrawn in every frame), where only a pair that keeps almost nothing of the frame
+  before is still a cut. Anything else is motion. With held frames on and no cadence re-timing, a
   moving pair right after a held one is reported as a cut: a change after a held frame is animation on twos or threes,
   shown as drawn. The readback is asynchronous (three may be in flight; beyond that the pair counts as motion) and lands
   before the interval's first mid is due. The mean cell difference in 0..765 units is the motion statistic the Pacer's
@@ -519,8 +521,9 @@ its 8 x 8 px flow grid:
   per-pixel choice between the frames was tried and read as patches.
 
 Both are measured with the local contrast an in-between keeps against the real frame, not PSNR or LPIPS, which reward
-the blend that reads as fog. Video mode keeps the plain render. The nearest-source regions are an option (`nearest_source`, off by default);
-`FH_STILL=0` turns the still test off for comparisons.
+the blend that reads as fog. Video mode keeps the plain render, except for the nearest-source regions, an option in
+either mode (`nearest_source`, off by default): on anime they turn redrawn effects (lightning, smears) and cuts the
+classifier took as motion into clean steps instead of a crossfade. `FH_STILL=0` turns the still test off for comparisons.
 
 ## Cadence (video mode)
 

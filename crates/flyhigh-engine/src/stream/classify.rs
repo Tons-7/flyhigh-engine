@@ -44,6 +44,15 @@ const CUT_LOST: f32 = 0.4;
 /// when its tiles scatter that much more than those of the moving pairs before it.
 const CUT_LOST_ALONE: f32 = 0.5;
 const CUT_ASTRAY_RISE: f32 = 0.2;
+/// Effects redrawn in every frame (lightning, fire, smears) look like a cut in one pair out of two or three, all through
+/// one shot; shown as drawn, those pairs turn the shot into a judder between the full rate and the drawn one. Once this
+/// many separate runs of such pairs (a flash and the frame after it are one) fall in the last `BURST_PAIRS` pairs, the
+/// shot is such a burst: only a pair that keeps almost nothing of the frame before (`CUT_LOST_SURE`) is still a cut. On
+/// four 24-minute episodes of two series, sampled by eye, the pairs a burst smooths were mostly redrawn effects; the
+/// few real cuts among them need `nearest_source` to step cleanly.
+const BURST_PAIRS: u32 = 8;
+const BURST_SUDDEN: u32 = 2;
+const CUT_LOST_SURE: f32 = 0.85;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -64,6 +73,9 @@ pub struct Thresholds {
     pub hold_max: f32,
     /// The first change after a held frame is not interpolated (see `Classification::after_hold`).
     pub step_after_hold: bool,
+    /// Sudden pairs close together are a burst whose pairs are motion (`BURST_PAIRS`); counted in pairs and tuned on
+    /// 24 fps video, so off for realtime capture.
+    pub burst: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,6 +95,9 @@ pub struct Classification {
     /// The share of the pair's tiles that changed and moved unlike every neighbour, 0..1.
     #[serde(default)]
     pub astray: f32,
+    /// The movement search found a cut or a flash, whether or not a burst kept it as motion.
+    #[serde(default)]
+    pub sudden: bool,
 }
 
 /// What the movement search found in a pair (classify_move.wgsl, classify_sum.wgsl).
@@ -123,14 +138,17 @@ pub struct Before {
     astray: [f32; 3],
     drift: f32,
     mean: f32,
+    /// One bit per pair, newest lowest: the movement search found a cut or a flash.
+    sudden: u32,
 }
 
 impl Before {
     /// What the pair that was decided as `c` leaves for the next one.
     pub fn then(mut self, c: &Classification, m: &Movement) -> Before {
-        if c.kind == IntervalKind::Motion {
+        if c.kind == IntervalKind::Motion && !c.sudden {
             self.astray = [self.astray[1], self.astray[2], m.astray];
         }
+        self.sudden = ((self.sudden << 1) | u32::from(c.sudden)) & ((1 << BURST_PAIRS) - 1);
         let searched = c.mean >= SEARCH_MEAN;
         (self.drift, self.mean) = if searched { (m.drift(), c.mean) } else { (0.0, 0.0) };
         self
@@ -150,7 +168,7 @@ impl Classification {
             },
         };
         let motion = mean as f64 * CELL_MAX as f64;
-        Classification { kind, mean, max, black: max == 0.0, motion, lost: 0.0, astray: 0.0 }
+        Classification { kind, mean, max, black: max == 0.0, motion, lost: 0.0, astray: 0.0, sudden: false }
     }
 
     /// The same pair once it is known whether the pair before it was a held frame. A change that follows a held frame
@@ -185,7 +203,11 @@ impl Classification {
         let fading = drift.abs() >= FLASH_DRIFT
             && drift * before.drift >= FLASH_DRIFT * FLASH_DRIFT
             && self.mean <= FADE_STEP * before.mean;
-        self.kind = if (cut || flash) && !fading { IntervalKind::Cut } else { IntervalKind::Motion };
+        self.sudden = (cut || flash) && !fading;
+        let runs = before.sudden & !(before.sudden >> 1);
+        let burst = th.burst && runs.count_ones() >= BURST_SUDDEN;
+        let kept = self.sudden && (!burst || m.lost >= CUT_LOST_SURE);
+        self.kind = if kept { IntervalKind::Cut } else { IntervalKind::Motion };
         self
     }
 }

@@ -12,10 +12,15 @@ fn engine() -> Engine {
 }
 
 fn anime(e: &Engine, w: u32, h: u32) -> GenTex {
+    anime_near(e, w, h, false)
+}
+
+fn anime_near(e: &Engine, w: u32, h: u32, near: bool) -> GenTex {
     let mut opts = TexOptions::new(w, h);
     opts.mode = TexMode::Video;
     opts.cadence = true;
     opts.protection_mask = true;
+    opts.near = near;
     GenTex::new(&e.gpu, &e.blob, &e.ops, opts, None).unwrap()
 }
 
@@ -57,6 +62,10 @@ fn write(gpu: &Gpu, gen: &GenTex, slot: usize, rgba: &[u8]) {
 }
 
 fn fingerprint(gpu: &Gpu, t: &wgpu::Texture) -> u64 {
+    pixels(gpu, t).iter().fold(0xcbf29ce484222325_u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x100000001b3))
+}
+
+fn pixels(gpu: &Gpu, t: &wgpu::Texture) -> Vec<u8> {
     let stage = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(W * H * 4),
@@ -73,15 +82,7 @@ fn fingerprint(gpu: &Gpu, t: &wgpu::Texture) -> u64 {
         wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     gpu.queue.submit(Some(enc.finish()));
-    Readback::new(
-        stage,
-        Box::new(|d: &[u8]| {
-            d.iter().fold(0xcbf29ce484222325_u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x100000001b3))
-        }),
-        None,
-    )
-    .block(gpu)
-    .unwrap()
+    Readback::new(stage, Box::new(|d: &[u8]| d.to_vec()), None).block(gpu).unwrap()
 }
 
 #[test]
@@ -158,27 +159,69 @@ fn cadence_1080p_memory() {
     let e = engine();
     let core = crate::Engine::from_shared(e.gpu.clone());
     let before = core.report().memory;
-    let mut gen = anime(&e, 1920, 1080);
-    assert_render_shared(&gen);
-    for _ in 0..4 {
-        gen.add_input(&e.gpu);
+    let mut tensors = Vec::new();
+    for near in [false, true] {
+        let mut gen = anime_near(&e, 1920, 1080, near);
+        assert_render_shared(&gen);
+        for _ in 0..4 {
+            gen.add_input(&e.gpu);
+        }
+        for _ in 0..2 {
+            gen.add_output(&e.gpu);
+        }
+        let active = core.report().memory;
+        let scratch = gen.scratch.as_ref().unwrap();
+        assert_eq!(
+            active.cadence_scratch.live_bytes,
+            [&scratch.bg_copy, &scratch.mask_a, &scratch.mask_b, &scratch.trust_a, &scratch.trust_b, &scratch.part]
+                .iter()
+                .map(|b| b.size())
+                .sum::<u64>(),
+            "no full-size composite intermediate"
+        );
+        eprintln!("1080p cadence memory (nearest source {near}): {}", serde_json::to_string(&active).unwrap());
+        tensors.push(active.tensors.live_bytes);
+        drop(gen);
+        assert_eq!(core.report().memory.live_bytes, before.live_bytes);
     }
-    for _ in 0..2 {
-        gen.add_output(&e.gpu);
+    assert!(tensors[1] <= tensors[0] + tensors[0] / 20, "nearest source keeps the shared workspace: {tensors:?}");
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn nearest_source_in_video_mode_never_crossfades_where_motion_is_lost() {
+    let e = engine();
+    let gpu = &e.gpu;
+    let (a, b) = (cel(0, 0, false), cel(0, 0, true));
+    let mae = |x: &[u8], y: &[u8]| {
+        x.iter().zip(y).map(|(p, q)| u64::from(p.abs_diff(*q))).sum::<u64>() as f64 / x.len() as f64
+    };
+    let off_both = |near: bool, t: f32| {
+        let mut opts = TexOptions::new(W, H);
+        opts.mode = TexMode::Video;
+        opts.cadence = true;
+        opts.near = near;
+        let mut gen = GenTex::new(gpu, &e.blob, &e.ops, opts, None).unwrap();
+        for _ in 0..3 {
+            gen.add_input(gpu);
+        }
+        gen.add_output(gpu);
+        for (slot, image) in [&a, &b, &b].into_iter().enumerate() {
+            write(gpu, &gen, slot, image);
+            gen.push_slot(gpu, slot).unwrap();
+        }
+        assert!(gen.generate(gpu, t, 0).unwrap());
+        let out = pixels(gpu, &gen.outs[0].0);
+        mae(&out, &a).min(mae(&out, &b))
+    };
+    // cadence re-timing moves the phase across the held frames, so which real picture is nearer is the engine's call
+    for t in [0.25, 0.75] {
+        let (blend, near) = (off_both(false, t), off_both(true, t));
+        assert!(
+            near < blend / 3.0,
+            "t {t}: difference from whichever real picture is closest: blend {blend:.2}, nearest source {near:.2}"
+        );
     }
-    let active = core.report().memory;
-    let scratch = gen.scratch.as_ref().unwrap();
-    assert_eq!(
-        active.cadence_scratch.live_bytes,
-        [&scratch.bg_copy, &scratch.mask_a, &scratch.mask_b, &scratch.trust_a, &scratch.trust_b, &scratch.part]
-            .iter()
-            .map(|b| b.size())
-            .sum::<u64>(),
-        "no full-size composite intermediate"
-    );
-    eprintln!("1080p cadence memory: {}", serde_json::to_string(&active).unwrap());
-    drop(gen);
-    assert_eq!(core.report().memory.live_bytes, before.live_bytes);
 }
 
 fn assert_render_shared(gen: &GenTex) {
