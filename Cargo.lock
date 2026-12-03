@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "flyhigh-capi"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "flyhigh-engine",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "flyhigh-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "flyhigh-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "flyhigh-options"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "flyhigh-player"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "flyhigh-engine",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "flyhigh-web"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "console_error_panic_hook",
  "flyhigh-engine",
@@ -1522,9 +1522,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
