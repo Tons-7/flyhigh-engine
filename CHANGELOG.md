@@ -30,6 +30,13 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 - `flyhigh-dev classify`: every pair of a video through the Stream's classifier at the source's size, one JSON line per
   pair with its time in the file, to measure the cut and burst rules on whole episodes.
 
+### Fixed
+
+- The Pacer comes back to full rate within a few cost samples once other GPU work stops. A stage's cost relaxed 10% a
+  sample toward a median of 16, so after a game or a heavy tab the samples taken under load held admission down for
+  20 to 30 seconds with a host timing one frame in 30. Three samples in a row under a third of the cost now end the
+  spike; fast samples between slow ones (a GPU still shared) do not.
+
 ## [0.7.0] - 2026-12-02
 
 ### Added
