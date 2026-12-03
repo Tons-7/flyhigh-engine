@@ -23,6 +23,8 @@ enum Command {
     Frames(cli::frames::Args),
     /// Any ffmpeg input through the library generator to any ffmpeg output
     Play(cli::play::Args),
+    /// Every pair of a video through the Stream's classifier, one JSON line per pair
+    Classify(cli::classify::Args),
     /// GPU time per generated frame on procedural frames (the PlanSession path)
     Bench(cli::bench::Args),
     /// Quality regression on ground-truth triplets; exits 1 on a regression
@@ -43,6 +45,7 @@ fn main() -> Result<()> {
         Command::Microbench => cli::microbench::run(),
         Command::Frames(a) => cli::frames::run(a),
         Command::Play(a) => cli::play::run(a),
+        Command::Classify(a) => cli::classify::run(a),
         Command::Bench(a) => cli::bench::run(a),
         Command::Quality(a) => {
             if !cli::quality::run(a)? {

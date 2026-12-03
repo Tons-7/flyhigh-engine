@@ -1,6 +1,7 @@
 //! The subcommands of the developer binary and what they share: the model directory, the CLI network options, fixture readers, the WxH parser.
 
 pub mod bench;
+pub mod classify;
 pub mod coop_tests;
 pub mod frames;
 pub mod microbench;
@@ -47,8 +48,8 @@ pub fn model_dir() -> PathBuf {
     repo_root().join("models")
 }
 
-// Network options of the CLI sessions: the library defaults plus the developer overrides FH_GMHS=0|1|2 (repair level)
-// and FH_CUBIC=0|1 (render sampler).
+// Network options of the CLI sessions: the library defaults plus the developer overrides FH_GMHS=0|1|2 (repair level),
+// FH_CUBIC=0|1 (render sampler) and FH_NEAR=1 (nearest-source regions, as hosts get with `nearest_source`).
 pub fn net_from_env(blob: &Blob) -> NetOpts {
     let mut n = NetOpts::new(blob);
     if let Some(v) = std::env::var_os("FH_GMHS") {
@@ -57,5 +58,6 @@ pub fn net_from_env(blob: &Blob) -> NetOpts {
     if let Some(v) = std::env::var_os("FH_CUBIC") {
         n.cubic = v.to_string_lossy().trim() != "0";
     }
+    n.near = flyhigh_engine::options::near_default();
     n
 }

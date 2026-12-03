@@ -53,7 +53,7 @@ fh_session_read_rgba(s, out, rgba, 1920 * 1080 * 4);           // waits for the 
 ## Stream
 
 ```c
-FhStreamOptions sto = fh_stream_options_default();              // realtime, scene cuts at 0.08, 4 + 4 slots
+FhStreamOptions sto = fh_stream_options_default();              // realtime, scene cuts at 0.06, 4 + 4 slots
 FhStream* st = fh_stream_create(engine, model, &so, &sto);
 // per source frame, with its timestamp (media or capture time, milliseconds):
 int slot = fh_stream_next_input(st, still_shown, n_still_shown);

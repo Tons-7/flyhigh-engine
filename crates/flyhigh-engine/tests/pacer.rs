@@ -158,6 +158,32 @@ fn costs_attack_fast_and_relax_slowly() {
 }
 
 #[test]
+fn costs_forget_a_spike_that_is_over() {
+    let mut c = RollingCost::default();
+    for _ in 0..16 {
+        c.push(30.0);
+    }
+    c.push(2.0);
+    c.push(2.5);
+    assert!(c.value() > 20.0, "two fast samples do not end a spike: {}", c.value());
+    c.push(2.2);
+    assert_eq!(c.value(), 2.5, "three in a row do, at the slowest of them");
+    c.push(2.0);
+    assert!(c.value() <= 2.5, "and the window is theirs: {}", c.value());
+
+    let mut busy = RollingCost::default();
+    for _ in 0..16 {
+        busy.push(30.0);
+    }
+    for _ in 0..10 {
+        busy.push(2.0);
+        busy.push(2.0);
+        busy.push(30.0);
+    }
+    assert!(busy.value() > 20.0, "fast samples between slow ones are a GPU still shared: {}", busy.value());
+}
+
+#[test]
 fn delay_and_target_sanitising() {
     assert_eq!(presentation_delay_ms(false, 41.7, 10.0, 4.0, 0.0, 60.0, 180.0), 60.0, "the floor covers small costs");
     assert_eq!(presentation_delay_ms(true, 41.7, 10.0, 4.0, 0.0, 60.0, 180.0), 41.7 + 4.0 + 20.0 + 25.0);

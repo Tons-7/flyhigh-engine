@@ -70,7 +70,7 @@ pub struct TexOptions {
     pub fast_render: bool,
     pub linear_t: bool,
     pub protection_mask: bool,
-    /// nearest-source regions (`NetOpts::near`, realtime mode)
+    /// nearest-source regions (`NetOpts::near`), in either mode
     pub near: bool,
     /// precise motion (`SessionOptions::precise_motion`): the two-level pair stage; `iw` x `ih` is its fine level
     pub precise: bool,
@@ -263,7 +263,8 @@ impl GenTex {
             // games (realtime); video and anime keep the soft blend until it is measured there
             decisive: crate::options::decisive_default() && opts.mode == TexMode::Realtime,
             still: crate::options::still_default() && opts.mode == TexMode::Realtime,
-            near: opts.near && opts.mode == TexMode::Realtime,
+            // the host's choice in either mode: on anime it turns redrawn effects and missed cuts into clean steps
+            near: opts.near,
             cascade: crate::options::cascade_for(opts.precise).0,
             cascade_iters: crate::options::cascade_for(opts.precise).1,
         };
