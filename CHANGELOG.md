@@ -5,6 +5,47 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+### Changed
+
+- Cuts and flashes are told from fast motion by movement. The classifier compared two frames cell by cell, and a thrown
+  character, a blade, a zoom or a pan differs there as much as a cut or a flash does. A pair that can be one is now
+  searched for movement on the GPU: what moves is found again in the other frame, together with its neighbourhood. A
+  pair is a cut when its textured tiles are lost or scattered and the change stands out of the pairs before it: flat
+  tiles are left out (a black background is found anywhere in another one), and effects or debris drawn anew in every
+  frame lose tiles all through a shot where a cut does it once. On a 24 fps anime episode labelled by eye (34,405
+  pairs, 524 cuts, 884 pairs of fast motion inside one shot) the pairs of motion shown without in-betweens go from 514
+  to 27 and the cuts taken for motion from 21 to 26; all pairs shown as cuts go from 1339 to 741. On 60 fps game
+  capture, 40 s of a shooter go from 360 cuts to none and 27 s of another game from 115 to 8. Fades
+  keep their in-betweens. A searched 1080p pair takes 0.39 to 0.49 ms with its readback where the classification took
+  0.19 to 0.29 (RTX 4060 Ti); the search runs for 6% of the episode's pairs and for half of the shooter's.
+- `scene_cut.threshold` defaults to 0.06 (was 0.08): it is now where a pair is tested, not where it is a cut, and cuts
+  between dark shots differ less than 0.08. A host with its own higher threshold can lower it.
+- Effects redrawn in every frame (lightning, fire, fist barrages, speed lines) no longer judder in video mode with
+  `nearest_source`. They pass the cut test in one pair out of two or three, and each such pair was shown as drawn in
+  the middle of an interpolated shot: at 120 fps five pictures, then one. Once two separate runs of such pairs fall
+  within eight pairs, the shot is a burst and only a pair that keeps almost nothing of the frame before (lost 0.85) is
+  still a cut; a flash and the frame after it are one run. On the labelled episode a burst smooths 75 pairs, 21 of them
+  real cuts of a fast montage: with `nearest_source` those step to the nearer frame, as a blend they would be ghosts,
+  so without it every cut stays a cut. The rule counts pairs and was tuned at 24 fps, so realtime capture keeps every
+  cut too.
+- `nearest_source` works in video mode too. On anime it turns what the network cannot follow (redrawn effects, and cuts
+  the classifier took as motion) into a clean step to the nearer real frame instead of a crossfade of two misplaced
+  copies. Still off by default; video players that use it get the cuts a burst smooths back as cuts.
+
+### Added
+
+- `flyhigh-dev classify`: every pair of a video through the Stream's classifier at the source's size, one JSON line per
+  pair with its time in the file, to measure the cut and burst rules on whole episodes.
+
+### Fixed
+
+- The Pacer comes back to full rate within a few cost samples once other GPU work stops. A stage's cost relaxed 10% a
+  sample toward a median of 16, so after a game or a heavy tab the samples taken under load held admission down for
+  20 to 30 seconds with a host timing one frame in 30. Three samples in a row under a third of the cost now end the
+  spike; fast samples between slow ones (a GPU still shared) do not.
+
 ## [0.7.1] - 2026-12-03
 
 ### Fixed

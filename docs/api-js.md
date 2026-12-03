@@ -78,7 +78,7 @@ stream.warmUp(); await device.queue.onSubmittedWorkDone();
 // per video frame (requestVideoFrameCallback):
 const slot = stream.nextInput(slotsStillShown);                     // the ring slot to write into
 stream.pushVideo(slot, video);
-const c = await stream.classify(previousSlot, slot);                // { kind: 'motion' | 'cut' | 'hold', mean, max, black, motion }
+const c = await stream.classify(previousSlot, slot);                // { kind: 'motion' | 'cut' | 'hold', mean, max, black, motion, lost, astray, textured, sudden }
 const flush = pacer.sourceFrame(now, { id: slot, pts_ms: metadata.mediaTime * 1000, kind: c.kind, motion: c.motion });
 // generate `flush` first (mids of the previous pair), then:
 const pts = metadata.mediaTime * 1000;
@@ -87,7 +87,7 @@ if (p.statsPending) await stream.stats();                           // video + c
 ```
 
 Stream options: `{ mode: 'realtime' | 'video', cadence, scene_cut: { threshold } | null, held_frames: { mean, max }
-| null, inputs, outputs }` (defaults: realtime, scene cuts on at 0.08, held frames off, four slots each).
+| null, inputs, outputs }` (defaults: realtime, scene cuts on at 0.06, held frames off, four slots each).
 `generate(t, out)` returns `false` when nothing was written (t = 0 without re-timing, or a held frame in video mode: the source frame is enough);
 `realReplaced()`, `reset()` (seek, decoder gap), `writeMask(bytes)`, `await readRgba(out)`, `report()`, `options()`.
 Camera warp on a pointer-locked page: `mouse(performance.now(), e.movementX, e.movementY)` per `pointermove`,

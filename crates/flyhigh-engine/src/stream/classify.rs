@@ -1,5 +1,5 @@
 //! The pair classifier: is the interval between two source frames motion, a scene cut or a held frame. A tiny
-//! compute pass over the two textures (classify.wgsl) and a 12-byte readback; the decision lands asynchronously,
+//! compute pass over the two textures (classify.wgsl) and a 40-byte readback; the decision lands asynchronously,
 //! before the interval's first mid is due.
 use super::IntervalKind;
 use crate::gpu::memory::Buffer;
@@ -17,22 +17,63 @@ pub const GRID: (u32, u32) = (48, 27);
 const IN_FLIGHT: usize = 3;
 /// The kernel's unit: the rgb absolute difference of one cell, 0..765 in 1/255 steps.
 const CELL_MAX: f32 = 765.0;
-const STATS_BYTES: u64 = 12;
+const STATS_BYTES: u64 = 40;
+/// The grid and the tiles of the movement search (classify_cells.wgsl, classify_move.wgsl), for each of the two frames.
+const CELLS: u64 = 96 * 54;
+const TILES: (u32, u32) = (12, 9);
+/// Pairs under this mean difference are not prepared for the search (and their brightness drift is not taken); the
+/// search itself runs only where it can decide (classify_move.wgsl).
+const SEARCH_MEAN: f32 = 0.03;
+/// The kernel sums brightness changes in quarter levels.
+const LUMA_UNITS: f32 = 4.0;
 // A coherent tile must change brightness by at least 32 levels, with enough change across the frame to distinguish
-// a flash from a small moving highlight. Flash steps use the cut path even during continuous camera motion.
+// a flash from a small moving highlight.
 const FLASH_LUMA: u32 = 32;
 const FLASH_MEAN: f32 = 0.045;
-/// A pair over the cut threshold is a cut only when the moving pair before it differed by less than this share of
-/// the threshold. A camera flick in a game is a run of large differences (on a 60 fps capture the pair before a
-/// "cut" differed by 54 to 98 against a threshold of 90), a cut a lone spike after a calm pair (1 to 35 on anime);
-/// taking a flick for a cut left it without in-betweens, a 16.7 ms step in the middle of 4 ms ones.
-const CUT_AFTER_CALM: f32 = 0.5;
+/// A flash leaves tiles that are nowhere in the other frame, and all of the frame gets brighter or all of it darker. A
+/// bright shape that moves is found again and darkens what it left. A drift is the share of the change that goes one
+/// way, less the share that goes the other, -1 to 1.
+const FLASH_LOST: f32 = 0.15;
+const FLASH_DRIFT: f32 = 0.9;
+/// A fade is a run of such steps in one direction: one that is at most this many times the step before goes on with it.
+const FADE_STEP: f32 = 2.0;
+/// Two pictures: the share of textured tiles found nowhere in the other frame, plus `CUT_ASTRAY` times the share that
+/// moves unlike every neighbour, plus `CUT_RISE` times how far the change stands out of the moving pairs before it (the
+/// logarithm of the ratio of the means, `RISE_MIN` to `RISE_MAX`), reaches `CUT_SCORE`. Flat tiles are left out: a
+/// black background is found anywhere in another black background, and a cut between two figures on black counted as
+/// one picture. Speed lines, debris and effects drawn anew in every frame lose and scatter tiles as well, but all
+/// through a shot, so the pair does not stand out of the ones before it; a cut does. Weighed on a 24-minute episode
+/// labelled by eye (524 cuts, 884 pairs of fast motion inside one shot).
+const CUT_ASTRAY: f32 = 2.0;
+const CUT_RISE: f32 = 0.2;
+const CUT_SCORE: f32 = 1.55;
+const RISE_MIN: f32 = -1.0;
+const RISE_MAX: f32 = 3.0;
+/// The moving pairs before: the last three that are not a repeated frame; a still shot before a cut counts as this much
+/// motion at least.
+const RISE_MOVING: f32 = 0.0033;
+const RISE_FLOOR: f32 = 0.01;
+/// Effects redrawn in every frame (lightning, fire, smears) look like a cut in one pair out of two or three, all through
+/// one shot; shown as drawn, those pairs turn the shot into a judder between the full rate and the drawn one. Once this
+/// many separate runs of such pairs (a flash and the frame after it are one) fall in the last `BURST_PAIRS` pairs, the
+/// shot is such a burst: only a pair that keeps almost nothing of the frame before (`CUT_LOST_SURE`) is still a cut. On
+/// four 24-minute episodes of two series, sampled by eye, the pairs a burst smooths were mostly redrawn effects; the
+/// few real cuts among them need `nearest_source` to step cleanly.
+const BURST_PAIRS: u32 = 8;
+const BURST_SUDDEN: u32 = 2;
+const CUT_LOST_SURE: f32 = 0.85;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ClassifyParams {
     gw: u32,
     gh: u32,
+    /// Sums of cell differences: from `floor` the frames are averaged for the search and the brightness drift taken,
+    /// from `cut`, or from `flash` with a tile step of `luma`, the search runs.
+    floor: u32,
+    cut: u32,
+    flash: u32,
+    luma: u32,
     _a: u32,
     _b: u32,
 }
@@ -40,13 +81,17 @@ struct ClassifyParams {
 /// Where motion ends and a cut or a hold begins, in mean per-channel difference (0..1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thresholds {
-    /// A pair whose mean difference is above this is a scene cut; None = never.
+    /// A pair whose mean difference is above this is tested for a scene cut; None = never.
     pub cut_mean: Option<f32>,
     /// A pair whose mean difference is below this and whose largest cell is below `hold_max` is a held frame.
     pub hold_mean: Option<f32>,
     pub hold_max: f32,
     /// The first change after a held frame is not interpolated (see `Classification::after_hold`).
     pub step_after_hold: bool,
+    /// Sudden pairs close together are a burst whose pairs are motion (`BURST_PAIRS`); counted in pairs and tuned on
+    /// 24 fps video, so off for realtime capture, and off without nearest source: the real cuts it lets through are
+    /// ghosts as a blend.
+    pub burst: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +105,89 @@ pub struct Classification {
     pub black: bool,
     /// The statistic the Pacer's motion-adaptive ceiling expects: the mean cell difference in 0..765 units.
     pub motion: f64,
+    /// The share of the pair's textured tiles found nowhere in the other frame, 0..1.
+    #[serde(default)]
+    pub lost: f32,
+    /// The share of the pair's textured tiles that changed and moved unlike every neighbour, 0..1.
+    #[serde(default)]
+    pub astray: f32,
+    /// The share of the pair's tiles that have a texture to be found by, 0..1.
+    #[serde(default)]
+    pub textured: f32,
+    /// The movement search found a cut or a flash, whether or not a burst kept it as motion.
+    #[serde(default)]
+    pub sudden: bool,
+}
+
+/// What the movement search found in a pair (classify_move.wgsl, classify_sum.wgsl).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Movement {
+    /// Shares of all the tiles: found nowhere in the other frame, and changed and moved unlike every neighbour.
+    pub lost: f32,
+    pub astray: f32,
+    /// The share of the tiles that have a texture, and the same two shares among those.
+    pub textured: f32,
+    pub lost_textured: f32,
+    pub astray_textured: f32,
+    /// The strongest one-direction brightness step of a tile, 0..255.
+    pub tile_luma: u32,
+    /// The brightness the frame gained and lost, in mean levels.
+    pub gained: f32,
+    pub darkened: f32,
+}
+
+impl Movement {
+    fn from_stats(s: &[u32]) -> Movement {
+        let tiles = (2 * TILES.0 * TILES.1) as f32;
+        let levels = LUMA_UNITS * CELLS as f32;
+        let textured = (s[7] as f32).max(1.0);
+        Movement {
+            lost: s[3] as f32 / tiles,
+            astray: s[4] as f32 / tiles,
+            textured: s[7] as f32 / tiles,
+            lost_textured: s[8] as f32 / textured,
+            astray_textured: s[9] as f32 / textured,
+            tile_luma: s[2],
+            gained: s[5] as f32 / levels,
+            darkened: s[6] as f32 / levels,
+        }
+    }
+
+    /// How unlike one picture the two frames are (`CUT_SCORE`), for a pair of mean difference `mean` after `before`.
+    fn unrelated(&self, mean: f32, before: &Before) -> f32 {
+        let moving = before.moving.into_iter().fold(RISE_FLOOR, f32::max);
+        let rise = (mean.max(f32::MIN_POSITIVE) / moving).ln().clamp(RISE_MIN, RISE_MAX);
+        self.lost_textured + CUT_ASTRAY * self.astray_textured + CUT_RISE * rise
+    }
+
+    /// How far the change goes one way: 1 the frame only gets brighter, -1 only darker.
+    fn drift(&self) -> f32 {
+        (self.gained - self.darkened) / (self.gained + self.darkened).max(f32::MIN_POSITIVE)
+    }
+}
+
+/// The pairs before the one to decide, as their readbacks landed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Before {
+    /// The mean difference of the last pairs that were not a repeated frame.
+    moving: [f32; 3],
+    drift: f32,
+    mean: f32,
+    /// One bit per pair, newest lowest: the movement search found a cut or a flash.
+    sudden: u32,
+}
+
+impl Before {
+    /// What the pair that was decided as `c` leaves for the next one.
+    pub fn then(mut self, c: &Classification, m: &Movement) -> Before {
+        if c.mean >= RISE_MOVING {
+            self.moving = [self.moving[1], self.moving[2], c.mean];
+        }
+        self.sudden = ((self.sudden << 1) | u32::from(c.sudden)) & ((1 << BURST_PAIRS) - 1);
+        let searched = c.mean >= SEARCH_MEAN;
+        (self.drift, self.mean) = if searched { (m.drift(), c.mean) } else { (0.0, 0.0) };
+        self
+    }
 }
 
 impl Classification {
@@ -74,7 +202,18 @@ impl Classification {
                 _ => IntervalKind::Motion,
             },
         };
-        Classification { kind, mean, max, black: max == 0.0, motion: mean as f64 * CELL_MAX as f64 }
+        let motion = mean as f64 * CELL_MAX as f64;
+        Classification {
+            kind,
+            mean,
+            max,
+            black: max == 0.0,
+            motion,
+            lost: 0.0,
+            astray: 0.0,
+            textured: 0.0,
+            sudden: false,
+        }
     }
 
     /// The same pair once it is known whether the pair before it was a held frame. A change that follows a held frame
@@ -90,36 +229,43 @@ impl Classification {
         self
     }
 
-    /// The same pair once the mean difference of the moving pair before it is known (`before`; None at the start):
-    /// a cut after a moving pair is the middle of a fast camera move (see `CUT_AFTER_CALM`).
-    pub fn after(mut self, before: Option<f32>, th: &Thresholds) -> Classification {
-        if let (IntervalKind::Cut, Some(cut), Some(before)) = (self.kind, th.cut_mean, before) {
-            if before >= cut * CUT_AFTER_CALM {
-                self.kind = IntervalKind::Motion;
-            }
+    /// The same pair once the movement search is in. How much two frames differ does not tell a cut or a flash from
+    /// fast motion: a shape thrown across the screen, a blade or a pan differs as much from frame to frame. What moves
+    /// is found again somewhere in the other frame, together with its neighbourhood; an unrelated picture is not.
+    pub fn with_movement(mut self, m: &Movement, before: &Before, th: &Thresholds) -> Classification {
+        (self.lost, self.astray, self.textured) = (m.lost_textured, m.astray_textured, m.textured);
+        if th.cut_mean.is_none() || self.kind == IntervalKind::Hold {
+            return self;
         }
+        let cut = self.kind == IntervalKind::Cut && m.unrelated(self.mean, before) >= CUT_SCORE;
+        let drift = m.drift();
+        let flash =
+            self.mean >= FLASH_MEAN && m.tile_luma >= FLASH_LUMA && m.lost >= FLASH_LOST && drift.abs() >= FLASH_DRIFT;
+        let fading = drift.abs() >= FLASH_DRIFT
+            && drift * before.drift >= FLASH_DRIFT * FLASH_DRIFT
+            && self.mean <= FADE_STEP * before.mean;
+        self.sudden = (cut || flash) && !fading;
+        let runs = before.sudden & !(before.sudden >> 1);
+        let burst = th.burst && runs.count_ones() >= BURST_SUDDEN;
+        let kept = self.sudden && (!burst || m.lost >= CUT_LOST_SURE);
+        self.kind = if kept { IntervalKind::Cut } else { IntervalKind::Motion };
         self
-    }
-
-    fn with_history(mut self, tile_luma: u32, before: Option<f32>, th: &Thresholds) -> Self {
-        if th.cut_mean.is_some() && self.mean >= FLASH_MEAN && tile_luma >= FLASH_LUMA {
-            self.kind = IntervalKind::Cut;
-            self
-        } else {
-            self.after(before, th)
-        }
     }
 }
 
 pub struct Classifier {
     sampler: wgpu::Sampler,
     stats: Buffer,
+    cells: Buffer,
+    tiles: Buffer,
     params: Buffer,
     stages: Vec<(Rc<Buffer>, Rc<Cell<bool>>)>,
-    bind_groups: HashMap<(usize, usize), wgpu::BindGroup>,
+    /// Per pair of slots: the grid pass and the cells pass, which read the two textures.
+    bind_groups: HashMap<(usize, usize), [wgpu::BindGroup; 2]>,
+    /// The search and its sum, which read buffers only.
+    search: Option<[wgpu::BindGroup; 2]>,
     thresholds: Thresholds,
-    /// The mean difference of the last pair that was not a hold, as its readback landed.
-    last_moving: Rc<Cell<Option<f32>>>,
+    before: Rc<Cell<Before>>,
     last_held: Rc<Cell<bool>>,
     /// Whether the pair that ends at an input slot was a held frame, as its readback landed.
     held: Rc<RefCell<HashMap<usize, bool>>>,
@@ -141,11 +287,33 @@ impl Classifier {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sum = |mean: f32| (mean * CELL_MAX * (GRID.0 * GRID.1) as f32) as u32;
+        let cut = thresholds.cut_mean;
         let params = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fh_classify_params"),
-            contents: bytemuck::bytes_of(&ClassifyParams { gw: GRID.0, gh: GRID.1, _a: 0, _b: 0 }),
+            contents: bytemuck::bytes_of(&ClassifyParams {
+                gw: GRID.0,
+                gh: GRID.1,
+                // a cut threshold under the search's own floor still gets its search
+                floor: sum(cut.map_or(SEARCH_MEAN, |c| c.min(SEARCH_MEAN))),
+                cut: cut.map_or(u32::MAX, sum),
+                flash: cut.map_or(u32::MAX, |_| sum(FLASH_MEAN)),
+                luma: FLASH_LUMA,
+                _a: 0,
+                _b: 0,
+            }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let storage = |label, size| {
+            gpu.buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let cells = storage("fh_classify_cells", 2 * CELLS * 4);
+        let tiles = storage("fh_classify_tiles", 2 * (TILES.0 * TILES.1) as u64 * 4);
         let stages = (0..IN_FLIGHT)
             .map(|_| {
                 let b = gpu.buffer(&wgpu::BufferDescriptor {
@@ -160,11 +328,14 @@ impl Classifier {
         Classifier {
             sampler,
             stats,
+            cells,
+            tiles,
             params,
             stages,
             bind_groups: HashMap::new(),
+            search: None,
             thresholds,
-            last_moving: Rc::new(Cell::new(None)),
+            before: Rc::new(Cell::new(Before::default())),
             last_held: Rc::new(Cell::new(false)),
             held: Rc::new(RefCell::new(HashMap::new())),
             classified: HashSet::new(),
@@ -185,19 +356,34 @@ impl Classifier {
     ) -> Option<Readback<Classification>> {
         let (stage, busy) = self.stages.iter().find(|(_, busy)| !busy.get()).map(|(s, b)| (s.clone(), b.clone()))?;
         busy.set(true);
-        let pipe = gpu.pipeline("classify");
-        let bg = self.bind_groups.entry((a.0, b.0)).or_insert_with(|| {
+        let pipes = ["classify", "classify_cells", "classify_move", "classify_sum"].map(|k| gpu.pipeline(k));
+        let group = |pipe: &wgpu::ComputePipeline, resources: &[wgpu::BindingResource]| {
+            let entries: Vec<_> = resources
+                .iter()
+                .enumerate()
+                .map(|(i, r)| wgpu::BindGroupEntry { binding: i as u32, resource: r.clone() })
+                .collect();
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fh_classify"),
                 layout: &pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a.1) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b.1) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.stats.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.params.as_entire_binding() },
-                ],
+                entries: &entries,
             })
+        };
+        let (stats, cells) = (self.stats.as_entire_binding(), self.cells.as_entire_binding());
+        let (tiles, params) = (self.tiles.as_entire_binding(), self.params.as_entire_binding());
+        let pair = self.bind_groups.entry((a.0, b.0)).or_insert_with(|| {
+            let [va, vb] = [a.1, b.1].map(wgpu::BindingResource::TextureView);
+            let sampler = wgpu::BindingResource::Sampler(&self.sampler);
+            [
+                group(&pipes[0], &[va.clone(), vb.clone(), sampler.clone(), stats.clone(), params.clone()]),
+                group(&pipes[1], &[va, vb, sampler, stats.clone(), cells.clone(), params.clone()]),
+            ]
+        });
+        let search = self.search.get_or_insert_with(|| {
+            [
+                group(&pipes[2], &[stats.clone(), cells.clone(), tiles.clone(), params.clone()]),
+                group(&pipes[3], &[stats.clone(), tiles.clone(), params.clone()]),
+            ]
         });
         // one stats buffer serves overlapping classifications: the zeroing, the dispatch and the copy out are
         // queue-ordered per submit
@@ -205,15 +391,24 @@ impl Classifier {
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fh_classify") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipe);
-            pass.set_bind_group(0, &*bg, &[]);
-            pass.dispatch_workgroups(GRID.0.div_ceil(8), GRID.1.div_ceil(9), 1);
+            let groups = [&pair[0], &pair[1], &search[0], &search[1]];
+            let sizes = [
+                (GRID.0.div_ceil(8), GRID.1.div_ceil(9), 1),
+                (12, 9, 1),
+                (TILES.0, TILES.1, 2),
+                ((2 * TILES.0 * TILES.1).div_ceil(64), 1, 1),
+            ];
+            for ((pipe, group), (x, y, z)) in pipes.iter().zip(groups).zip(sizes) {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(x, y, z);
+            }
         }
         enc.copy_buffer_to_buffer(&self.stats, 0, &stage, 0, STATS_BYTES);
         gpu.queue.submit(Some(enc.finish()));
         let th = self.thresholds;
         let cells = GRID.0 * GRID.1;
-        let last_moving = self.last_moving.clone();
+        let before = self.before.clone();
         let last_held = self.last_held.clone();
         let (held_by_slot, slot) = (self.held.clone(), b.0);
         held_by_slot.borrow_mut().remove(&slot);
@@ -222,11 +417,10 @@ impl Classifier {
             &stage,
             Box::new(move |d: &[u8]| {
                 let s: &[u32] = bytemuck::cast_slice(&d[..STATS_BYTES as usize]);
-                let c = Classification::from_stats(s[0], s[1], cells, &th).with_history(s[2], last_moving.get(), &th);
+                let m = Movement::from_stats(s);
+                let c = Classification::from_stats(s[0], s[1], cells, &th).with_movement(&m, &before.get(), &th);
+                before.set(before.get().then(&c, &m));
                 let held = c.kind == IntervalKind::Hold;
-                if !held {
-                    last_moving.set(Some(c.mean));
-                }
                 let c = c.after_hold(last_held.get(), &th);
                 last_held.set(held);
                 held_by_slot.borrow_mut().insert(slot, held);
@@ -244,7 +438,7 @@ impl Classifier {
     /// A seek or a new source: the pair before the next one is no longer the one this saw.
     pub fn forget_history(&self) {
         self.last_held.set(false);
-        self.last_moving.set(None);
+        self.before.set(Before::default());
         self.held.borrow_mut().clear();
     }
 

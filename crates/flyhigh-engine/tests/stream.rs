@@ -3,7 +3,7 @@
 use flyhigh_engine::api::Engine;
 use flyhigh_engine::gen_tex::TexOptions;
 use flyhigh_engine::gpu::readback::Readback;
-use flyhigh_engine::stream::classify::{Classification, Thresholds, GRID};
+use flyhigh_engine::stream::classify::{Before, Classification, Movement, Thresholds, GRID};
 use flyhigh_engine::stream::{Generated, HeldFrames, IntervalKind, Mode, Stream, StreamOptions};
 use std::path::PathBuf;
 
@@ -12,7 +12,13 @@ const H: u32 = 192;
 
 #[test]
 fn classification_thresholds_are_pure() {
-    let th = Thresholds { cut_mean: Some(0.08), hold_mean: Some(0.0033), hold_max: 0.06, step_after_hold: true };
+    let th = Thresholds {
+        cut_mean: Some(0.08),
+        hold_mean: Some(0.0033),
+        hold_max: 0.06,
+        step_after_hold: true,
+        burst: true,
+    };
     let cells = GRID.0 * GRID.1;
     let identical = Classification::from_stats(0, 0, cells, &th);
     assert_eq!((identical.kind, identical.black), (IntervalKind::Hold, true));
@@ -23,13 +29,90 @@ fn classification_thresholds_are_pure() {
     assert!((motion.motion - 20.0).abs() < 0.01, "the Pacer's motion units are the mean cell difference");
     let noise = Classification::from_stats(cells, 30, cells, &th);
     assert_eq!(noise.kind, IntervalKind::Hold, "codec noise on a held frame stays a hold");
-    let off = Thresholds { cut_mean: None, hold_mean: None, hold_max: 0.0, step_after_hold: false };
+    let off = Thresholds { cut_mean: None, hold_mean: None, hold_max: 0.0, step_after_hold: false, burst: false };
     assert_eq!(Classification::from_stats(cells * 765, 765, cells, &off).kind, IntervalKind::Motion);
-    // a cut is a lone spike after a calm pair; after a moving pair it is the middle of a fast camera move
-    assert_eq!(cut.after(Some(0.02), &th).kind, IntervalKind::Cut);
-    assert_eq!(cut.after(None, &th).kind, IntervalKind::Cut);
-    assert_eq!(cut.after(Some(0.07), &th).kind, IntervalKind::Motion);
-    assert_eq!(motion.after(Some(0.2), &th).kind, IntervalKind::Motion);
+    // a large difference is a cut when the textured tiles are found nowhere in the other frame, scatter all over it
+    // and the change stands out of the pairs before it
+    let moved = |lost, astray| Movement {
+        lost,
+        astray,
+        textured: 1.0,
+        lost_textured: lost,
+        astray_textured: astray,
+        tile_luma: 80,
+        gained: 12.0,
+        darkened: 10.0,
+    };
+    let none = Before::default();
+    let action = none.then(&cut, &moved(0.2, 0.3));
+    assert_eq!(
+        cut.with_movement(&moved(0.2, 0.3), &none, &th).kind,
+        IntervalKind::Motion,
+        "action out of a still shot"
+    );
+    assert_eq!(cut.with_movement(&moved(0.7, 0.3), &action, &th).kind, IntervalKind::Motion, "a fast zoom");
+    assert_eq!(cut.with_movement(&moved(0.2, 0.6), &action, &th).kind, IntervalKind::Motion, "a turning background");
+    assert_eq!(cut.with_movement(&moved(0.6, 0.65), &action, &th).kind, IntervalKind::Cut, "a cut in the action");
+    assert_eq!(cut.with_movement(&moved(0.5, 0.35), &none, &th).kind, IntervalKind::Cut, "a cut out of a still shot");
+    assert_eq!(cut.with_movement(&moved(0.5, 0.35), &action, &th).kind, IntervalKind::Motion, "the same, mid action");
+    let later = (0..3).fold(action, |b, _| b.then(&motion, &moved(0.0, 0.0)));
+    assert_eq!(cut.with_movement(&moved(0.5, 0.35), &later, &th).kind, IntervalKind::Cut, "the action is over");
+    // two figures on black: the black tiles are found anywhere and do not count
+    let on_black = Movement {
+        lost: 0.1,
+        astray: 0.05,
+        textured: 0.1,
+        lost_textured: 1.0,
+        astray_textured: 0.5,
+        ..moved(0.0, 0.0)
+    };
+    assert_eq!(cut.with_movement(&on_black, &action, &th).kind, IntervalKind::Cut);
+    assert_eq!(cut.with_movement(&on_black, &action, &th).lost, 1.0, "the shares reported are those of textured tiles");
+    assert_eq!(motion.with_movement(&moved(0.6, 0.65), &none, &th).kind, IntervalKind::Motion);
+    assert_eq!(noise.with_movement(&moved(0.0, 0.0), &none, &th).kind, IntervalKind::Hold);
+    // a flash goes one way and is found nowhere; a bright shape that moves darkens what it left
+    let step = Classification::from_stats(cells * 765 / 20, 400, cells, &th);
+    let flash = Movement { lost: 0.2, tile_luma: 64, gained: 12.0, ..Movement::default() };
+    let clear = Movement { gained: 0.0, darkened: 12.0, ..flash };
+    assert_eq!(step.kind, IntervalKind::Motion, "a mean difference of 0.05 is under the cut threshold");
+    let onset = step.with_movement(&flash, &none, &th);
+    assert_eq!(onset.kind, IntervalKind::Cut);
+    let lit = none.then(&onset, &flash);
+    assert_eq!(step.with_movement(&clear, &lit, &th).kind, IntervalKind::Cut, "the frame after the flash");
+    assert_eq!(
+        step.with_movement(&flash, &none.then(&step, &moved(0.2, 0.2)), &th).kind,
+        IntervalKind::Cut,
+        "in a pan"
+    );
+    assert_eq!(step.with_movement(&flash, &lit, &th).kind, IntervalKind::Motion, "the next step of a fade");
+    assert_eq!(cut.with_movement(&Movement { lost: 1.0, ..flash }, &lit, &th).kind, IntervalKind::Cut, "far brighter");
+    assert_eq!(step.with_movement(&Movement { darkened: 4.0, ..flash }, &none, &th).kind, IntervalKind::Motion);
+    assert_eq!(step.with_movement(&Movement { lost: 0.1, ..flash }, &none, &th).kind, IntervalKind::Motion);
+    assert_eq!(step.with_movement(&Movement { tile_luma: 16, ..flash }, &none, &th).kind, IntervalKind::Motion);
+    assert_eq!(step.with_movement(&flash, &none, &off).kind, IntervalKind::Motion);
+    // lightning redrawn in every frame looks like a cut every other pair: after two such pairs the shot is a burst
+    let bolt = moved(0.7, 0.6);
+    let first = cut.with_movement(&bolt, &none, &th);
+    assert_eq!(first.kind, IntervalKind::Cut, "the first is a cut");
+    let one = none.then(&first, &bolt).then(&motion, &moved(0.1, 0.1));
+    let second = cut.with_movement(&bolt, &one, &th);
+    assert_eq!(second.kind, IntervalKind::Cut, "a second is too");
+    let burst = one.then(&second, &bolt);
+    let third = cut.with_movement(&bolt, &burst, &th);
+    assert_eq!(third.kind, IntervalKind::Motion, "then the shot is smoothed throughout");
+    assert!(third.sudden, "and still counts towards the burst");
+    let realtime = Thresholds { burst: false, ..th };
+    assert_eq!(cut.with_movement(&bolt, &burst, &realtime).kind, IntervalKind::Cut, "realtime capture has no bursts");
+    assert_eq!(cut.with_movement(&moved(0.9, 0.7), &burst, &th).kind, IntervalKind::Cut, "a new picture still cuts");
+    let calm = (0..8).fold(burst.then(&third, &bolt), |b, _| b.then(&motion, &moved(0.1, 0.1)));
+    assert_eq!(cut.with_movement(&bolt, &calm, &th).kind, IntervalKind::Cut, "the burst is over");
+    let after = step.with_movement(&clear, &lit, &th);
+    let flashed = lit.then(&after, &clear);
+    assert_eq!(
+        cut.with_movement(&moved(0.6, 0.65), &flashed, &th).kind,
+        IntervalKind::Cut,
+        "a flash is one run, not a burst"
+    );
     // a change after a held frame is animation on twos or threes: shown as drawn, not interpolated
     assert_eq!(motion.after_hold(true, &th).kind, IntervalKind::Cut);
     assert_eq!(motion.after_hold(false, &th).kind, IntervalKind::Motion);
@@ -196,6 +279,45 @@ fn a_local_flash_and_its_clear_frame_are_discontinuities() {
     let clear = s.classify(&e.gpu, 1, 0).unwrap().block(&e.gpu).unwrap();
     assert!(onset.mean < 0.08, "the localized flash is below the ordinary cut threshold");
     assert_eq!((onset.kind, clear.kind), (IntervalKind::Cut, IntervalKind::Cut));
+}
+
+/// A dark ground with detail, and a bright detailed shape at `x`.
+fn thrown(x: i32) -> Vec<u8> {
+    let mut v = vec![255u8; (W * H * 4) as usize];
+    for py in 0..H as i32 {
+        for px in 0..W as i32 {
+            let ground = 20 + ((px / 12 * 37 + py / 12 * 53) % 23);
+            let (sx, sy) = (px - x, py - 48);
+            let inside = (0..80).contains(&sx) && (0..96).contains(&sy);
+            let value = if inside { 150 + ((sx / 10 * 29 + sy / 10 * 41) % 90) } else { ground };
+            v[((py * W as i32 + px) * 4) as usize..][..3].fill(value as u8);
+        }
+    }
+    v
+}
+
+#[test]
+#[ignore]
+fn fast_motion_is_not_a_cut_or_a_flash() {
+    let Some(e) = engine() else { return };
+    let mut s = Stream::new(&e.gpu, &e.blob, &e.ops, TexOptions::new(W, H), &StreamOptions::default(), None).unwrap();
+    for (slot, x) in [20, 56, 92].into_iter().enumerate() {
+        write(&e, &s, slot, &thrown(x));
+    }
+    write(&e, &s, 3, &frame(40.0));
+    let calm = s.classify(&e.gpu, 0, 0).unwrap().block(&e.gpu).unwrap();
+    let first = s.classify(&e.gpu, 0, 1).unwrap().block(&e.gpu).unwrap();
+    let next = s.classify(&e.gpu, 1, 2).unwrap().block(&e.gpu).unwrap();
+    let cut = s.classify(&e.gpu, 2, 3).unwrap().block(&e.gpu).unwrap();
+    eprintln!(
+        "{calm:?}
+{first:?}
+{next:?}
+{cut:?}"
+    );
+    assert!(first.mean > 0.08 && next.mean > 0.08, "over the cut threshold");
+    assert_eq!((first.kind, next.kind), (IntervalKind::Motion, IntervalKind::Motion), "thrown after a still frame");
+    assert_eq!(cut.kind, IntervalKind::Cut, "a cut in the middle of fast motion");
 }
 
 #[test]
