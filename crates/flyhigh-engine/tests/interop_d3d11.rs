@@ -6,10 +6,13 @@ use flyhigh_engine::interop::{d3d11_import_supported, d3d11_shared_texture, Shar
 use flyhigh_engine::{Engine, EngineOptions, Model, Session, SessionOptions};
 use std::path::PathBuf;
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIResource1, DXGI_SHARED_RESOURCE_READ,
+    DXGI_SHARED_RESOURCE_WRITE,
+};
 
 const W: u32 = 256;
 const H: u32 = 192;
@@ -40,12 +43,20 @@ struct D3d {
 }
 
 impl D3d {
-    fn new() -> Option<D3d> {
+    /// A device on the engine's own GPU: a shared handle from another adapter (the integrated GPU of a laptop with
+    /// two) does not import, and the driver reports that as out of memory.
+    fn new(engine: &wgpu::AdapterInfo) -> Option<D3d> {
+        let adapter = unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(|a: &IDXGIAdapter1| {
+                a.GetDesc1().is_ok_and(|d| d.VendorId == engine.vendor && d.DeviceId == engine.device)
+            })?
+        };
         let (mut device, mut ctx) = (None, None);
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 windows::Win32::Foundation::HMODULE::default(),
                 D3D11_CREATE_DEVICE_FLAG(0),
                 None,
@@ -119,8 +130,8 @@ fn a_d3d11_texture_feeds_the_engine_without_a_copy() {
         eprintln!("skipped: {} has no VK_KHR_external_memory_win32", engine.info().name);
         return;
     }
-    let Some(d3d) = D3d::new() else {
-        eprintln!("skipped: no D3D11 hardware device");
+    let Some(d3d) = D3d::new(&engine.gpu().adapter.get_info()) else {
+        eprintln!("skipped: no D3D11 device on {}", engine.info().name);
         return;
     };
     let (_keep_a, ha) = d3d.shared(&frame(0.0));
