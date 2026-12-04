@@ -108,6 +108,19 @@ fn exact_grid_shows_a_source_frame_only_where_a_tick_lands_on_it() {
     }
     let cut = plan_source_cadence(0.0, 0.0, 0.0, 1000.0 / 24.0, 60.0, false);
     assert!(cut.slots.iter().all(|s| s.kind != Kind::Interpolate), "a cut keeps the grid on source frames");
+    // and on the frame that is due, not the nearest one
+    let interval = 1000.0 / 24.0;
+    let (mut next_at, mut phase, mut start) = (0.0, 0.0, 1000.0);
+    for _ in 0..12 {
+        let g = plan_source_cadence(next_at, phase, start, interval, 160.0, false);
+        for s in &g.slots {
+            let on_next = (1.0 - s.t) * interval <= 0.05 * g.step_ms;
+            assert_eq!(s.kind == Kind::Current, on_next, "t {:.3}: {:?}", s.t, s.kind);
+        }
+        next_at = g.next_at;
+        phase = g.next_phase_ms;
+        start += interval;
+    }
 }
 
 fn entry(due: f64, id: u32) -> Entry {
@@ -943,6 +956,90 @@ fn a_factor_above_the_display_still_shows_a_frame_on_every_tick() {
                 "{hz} Hz, lookahead {lookahead}: {presents:?}, {:?}",
                 r.report.counters
             );
+        }
+    }
+}
+
+// A video-mode host: after frame n the Stream generates (n - 2, n - 1) whatever a request names. Returns what `shown`
+// does after the first 3 s, the re-timed real slots and the requests that named another interval.
+fn shown_video(hz: f64, fps: f64, pattern: &[IntervalKind]) -> (Vec<(i64, f64, u32)>, u32, u32) {
+    let opts = PacerOptions { lookahead: true, mid_cost_seed_ms: 0.3, ..PacerOptions::default() };
+    let mut pacer = Pacer::new(&opts).unwrap();
+    let tick_ms = 1000.0 / hz;
+    let frames = regular(fps, 12.0);
+    let mut content: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+    let (mut next, mut outputs, mut retimed, mut astray, mut out) = (0usize, 0u32, 0u32, 0u32, Vec::new());
+    let mut issue = |pacer: &mut Pacer,
+                     now: f64,
+                     reqs: Vec<Request>,
+                     pushed: usize,
+                     content: &mut std::collections::HashMap<u32, f64>| {
+        for r in reqs {
+            if pushed < 3 {
+                pacer.skipped(r.id);
+                continue;
+            }
+            let (a, b) = (pushed - 3, pushed - 2);
+            if (r.previous as usize, r.current as usize) != (a, b) {
+                astray += 1;
+            }
+            if r.retime {
+                retimed += 1;
+            }
+            outputs += 1;
+            content.insert(outputs, frames[a].1 + r.t as f64 * (frames[b].1 - frames[a].1));
+            pacer.generated(now, r.id, Frame::Output(outputs));
+        }
+    };
+    let end = frames.last().unwrap().0;
+    for i in 0..(end / tick_ms) as i64 {
+        let now = i as f64 * tick_ms;
+        while next < frames.len() && frames[next].0 <= now {
+            let f = SourceFrame {
+                id: next as u32,
+                pts_ms: frames[next].1,
+                kind: if next == 0 { IntervalKind::Motion } else { pattern[next % pattern.len()] },
+                motion: Some(8.0),
+                skipped: 0,
+            };
+            let flush = pacer.source_frame(frames[next].0, f);
+            issue(&mut pacer, frames[next].0, flush, next, &mut content);
+            next += 1;
+        }
+        let t = pacer.display_tick(now);
+        issue(&mut pacer, now, t.generate, next, &mut content);
+        if let (Some(p), true) = (t.present, now > 3000.0) {
+            let media = match p.frame {
+                Frame::Source(id) => frames[id as usize].1,
+                Frame::Output(id) => content[&id],
+            };
+            out.push((i, media, t.factor));
+        }
+    }
+    (out, retimed, astray)
+}
+
+#[test]
+fn video_mode_on_the_grid_generates_the_interval_the_stream_has() {
+    use IntervalKind::{Hold, Motion};
+    // 23.976 fps on displays no factor fits, so Auto runs the grid
+    for hz in [160.0, 165.0, 100.0, 60.0] {
+        for pattern in [&[Motion][..], &[Hold, Motion][..], &[Hold, Hold, Motion][..]] {
+            let (s, retimed, astray) = shown_video(hz, 24000.0 / 1001.0, pattern);
+            let back = s.windows(2).filter(|w| w[1].1 < w[0].1 - 0.01).count();
+            let off = off_pace(&s, 1000.0 / hz);
+            eprintln!(
+                "{hz} Hz, {pattern:?}: {} pictures, {back} back, {:.2} % off pace, {retimed} re-timed",
+                s.len(),
+                off * 100.0
+            );
+            assert_eq!(astray, 0, "{hz} Hz {pattern:?}: requests for another interval than the Stream's");
+            assert_eq!(back, 0, "{hz} Hz {pattern:?}: the picture stepped back");
+            assert!(off < 0.02, "{hz} Hz {pattern:?}: {off:.3} off pace");
+            assert!(s.len() as f64 > 8.9 * hz * 0.97, "{hz} Hz {pattern:?}: a picture on every tick, {}", s.len());
+            if pattern.len() > 1 {
+                assert!(retimed > 0, "{hz} Hz {pattern:?}: real slots on the grid are re-timed");
+            }
         }
     }
 }
