@@ -1,5 +1,5 @@
 //! The Stream over C: frames with timestamps in, intervals out (CPU RGBA8 frames until the texture interop of phase
-//! 4). Single-threaded use per handle; a failed call returns -1 or null and `fh_last_error` has the message.
+//! 4). Threads and errors: the crate documentation.
 use crate::core::FhSessionOptions;
 use crate::{guard, set_err, write_json};
 use flyhigh_engine::stream::{Generated, HeldFrames, IntervalKind, Mode, SceneCut, Shown, Stream, StreamOptions};
@@ -630,7 +630,8 @@ pub unsafe extern "C" fn fh_stream_import_d3d11(
         #[cfg(windows)]
         {
             use flyhigh_engine::interop::{d3d11_shared_texture, SharedTexture};
-            let tex = d3d11_shared_texture(unsafe { &*e }, handle, &SharedTexture::rgba8(width, height));
+            // SAFETY: the caller vouches for the handle (this function's contract)
+            let tex = unsafe { d3d11_shared_texture(&*e, handle, &SharedTexture::rgba8(width, height)) };
             match tex.and_then(|t| unsafe { &mut *s }.add_input_texture(t)) {
                 Ok(slot) => slot as i32,
                 Err(err) => {
