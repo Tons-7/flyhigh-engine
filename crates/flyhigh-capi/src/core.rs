@@ -1,6 +1,5 @@
 //! The Core over C: `fh_engine_*` (the device), `fh_model_*`, `fh_session_*` (two frames in, one frame out, CPU RGBA8
-//! frames; GPU textures through the import calls). Single-threaded use per handle; a failed call returns -1 or null and
-//! `fh_last_error` has the message.
+//! frames; GPU textures through the import calls). Threads and errors: the crate documentation.
 use crate::{guard, set_err, write_json};
 use flyhigh_engine::{
     Engine, EngineOptions, Internal, Model, RenderSampling, Session, SessionOptions, StaticProtection,
@@ -37,6 +36,12 @@ impl FhEngineOptions {
             4 => Some(wgpu::Backends::GL),
             b => return Err(format!("unknown backend {b} (0 auto, 1 vulkan, 2 dx12, 3 metal, 4 gl)")),
         };
+        let precision = match self.precision {
+            0 => flyhigh_engine::Precision::Auto,
+            1 => flyhigh_engine::Precision::F16,
+            2 => flyhigh_engine::Precision::F32,
+            p => return Err(format!("unknown precision {p} (0 auto, 1 f16, 2 f32)")),
+        };
         let text =
             |p: *const c_char| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().to_string());
         Ok(EngineOptions {
@@ -44,11 +49,7 @@ impl FhEngineOptions {
             tensor_cores: self.tensor_cores != 0,
             autotune: self.autotune != 0,
             adapter: text(self.adapter),
-            precision: match self.precision {
-                1 => flyhigh_engine::Precision::F16,
-                2 => flyhigh_engine::Precision::F32,
-                _ => flyhigh_engine::Precision::Auto,
-            },
+            precision,
             tune_cache: text(self.tune_cache).map(Into::into),
             compact_memory: self.compact_memory != 0,
             dxc_path: text(self.dxc_path).map(Into::into),
@@ -641,7 +642,8 @@ pub unsafe extern "C" fn fh_session_import_d3d11(
         #[cfg(windows)]
         {
             use flyhigh_engine::interop::{d3d11_shared_texture, SharedTexture};
-            let tex = d3d11_shared_texture(unsafe { &*e }, handle, &SharedTexture::rgba8(width, height));
+            // SAFETY: the caller vouches for the handle (this function's contract)
+            let tex = unsafe { d3d11_shared_texture(&*e, handle, &SharedTexture::rgba8(width, height)) };
             match tex.and_then(|t| unsafe { &mut *s }.add_input_texture(t)) {
                 Ok(slot) => slot as i32,
                 Err(err) => {

@@ -1,7 +1,8 @@
 //! C ABI of the engine for hosts that are not Rust (C / C++ / C# / Python): the layers (ARCHITECTURE.md) behind opaque
 //! handles. Built as `flyhigh.dll` / `libflyhigh.so` / `libflyhigh.dylib` (and a static library); the header is
-//! `include/flyhigh.h`, the guide `docs/api-c.md`. Single-threaded use per handle. Errors: a call returns null or -1
-//! and `fh_last_error` holds the message.
+//! `include/flyhigh.h`, the guide `docs/api-c.md`. An engine, its models and every session, stream and generator made
+//! from them share state (`Rc`, `RefCell`): one thread at a time for the group; a pacer shares nothing. Errors: a call
+//! returns null or -1 and `fh_last_error` holds the message.
 //!
 //! - core.rs: `fh_engine_*` (the device), `fh_model_*`, `fh_session_*` (two frames in, one frame out)
 //! - stream.rs: `fh_stream_*` (frames with timestamps in, intervals out)
@@ -134,6 +135,10 @@ pub unsafe extern "C" fn fh_generator_create(
             return std::ptr::null_mut();
         }
         let (e, m, o) = unsafe { (&*e, &*m, &*o) };
+        let refuse = |message: String| {
+            set_err(message);
+            std::ptr::null_mut()
+        };
         let mut opts = Options::new(o.width, o.height);
         if o.k > 0 {
             opts.k = o.k;
@@ -141,13 +146,21 @@ pub unsafe extern "C" fn fh_generator_create(
         if o.internal_w > 0 && o.internal_h > 0 {
             opts.internal = Some((o.internal_w, o.internal_h));
         }
-        opts.mode = if o.mode == 1 { Mode::Video } else { Mode::Realtime };
-        opts.repair = o.repair.min(2);
+        opts.mode = match o.mode {
+            0 => Mode::Realtime,
+            1 => Mode::Video,
+            m => return refuse(format!("unknown mode {m} (0 realtime, 1 video)")),
+        };
+        if o.repair > 2 {
+            return refuse(format!("unknown repair {} (0 off, 1 safe, 2 aggressive)", o.repair));
+        }
+        opts.repair = o.repair;
         opts.cadence = o.cadence != 0;
         opts.cubic = match o.render_sampling {
+            0 => None,
             1 => Some(false),
             2 => Some(true),
-            _ => None,
+            s => return refuse(format!("unknown render_sampling {s} (0 the model's, 1 bilinear, 2 bicubic)")),
         };
         opts.keep_static = o.keep_static != 0;
         if o.static_frames > 0 {
