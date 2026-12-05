@@ -1222,6 +1222,9 @@ impl Pacer {
         }
         let tick_ms = if self.display.ready() { self.display.floor_ms() } else { 0.0 };
         self.source.advance_clock(now, pts_step, tick_ms);
+        if self.opts.low_latency && !self.exact() {
+            self.source.clock_not_after(now);
+        }
 
         // the delay must cover the batch compute (own plus the previous draining), or high factors drop early mids
         let wall_pair = self.source.wall_pair_ms();
@@ -1266,7 +1269,8 @@ impl Pacer {
         let (rise, fall) = if exact {
             (wall_pair.max(2.0), 2.0)
         } else if self.opts.low_latency {
-            (2.0, 0.25)
+            // a faster rise chases the uneven start of a motion and holds its first frames back
+            (0.25, 0.25)
         } else {
             (if burst_pad > 0.0 { 2.0 } else { 0.25 }, 0.25)
         };
