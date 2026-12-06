@@ -5,6 +5,8 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-06
+
 ### Changed
 
 - `interop::d3d11_shared_texture`, `vulkan_interop::import_buffer` and `vulkan_interop::import_semaphore` are `unsafe`:
