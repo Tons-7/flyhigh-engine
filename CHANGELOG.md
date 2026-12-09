@@ -5,6 +5,51 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Outputs the host owns: a D3D11 texture shared through an NT handle becomes an output slot
+  (`interop::d3d11_shared_output` + `add_output_texture` on a session or a stream; C `fh_session_import_output_d3d11`
+  / `fh_stream_import_output_d3d11`, C ABI 1.3) and the generator writes the in-betweens straight into it, with no
+  copy and no Vulkan device on the host's side. A shared `ID3D11Fence` orders the two
+  (`vulkan_interop::import_d3d11_fence`, C `fh_d3d11_fence_import`, then `fh_vk_signal`; D3D11 waits for the
+  value). On an RTX 4060 Ti the frame D3D11 reads equals the engine's own output byte for byte.
+- `Stream::remove_input` / `remove_output` (C `fh_stream_remove_input` / `fh_stream_remove_output`, Python
+  `remove_input`, C++ `removeInput`): a slot's texture, or the engine's hold on an imported one, is released, the
+  other slots keep their indices and the next slot added takes the free one. Refused for an input the stream still
+  reads. A host's pool that grew under load shrinks again.
+- The memory report's `frame_state`: what the plans keep from pair to pair at the frame's size (static protection's
+  counters and age, its tiles, the protection mask), until now inside `initialized_buffers`. At 1080p on the fast
+  render 12.6 of the 17.3 MB were that; weights and constants are 4.7 MB, most of it one slab.
+
+### Changed
+
+- Video mode without cadence keeps two pair contexts instead of three (the pair before the current one is read by
+  cadence alone), on one shared workspace as with cadence, and takes `fast_render` when the host asks for it (it was
+  ignored in video mode). On moving pictures the exact render's frames are bit for bit those of before (a 12-frame
+  pan, 30 in-betweens); the fast render gives the exact render's frames within 62 dB. 1080p video, no cadence,
+  internal 624 x 352, autotune on (a host's settings): 242.7 -> 103.3 MB of engine buffers with the fast render
+  (tensors 186.6 -> 81.3, weights and constants 5.2, frame state 16.8), 138.8 MB without it. With cadence the
+  three sessions share static protection's counters and the mask too (see Fixed): 56.1 -> 31.0 MB of weights,
+  constants and frame state, tensors unchanged at 138.7 MB, the same frames on a pan.
+- The autotuner times its candidates outside the plan's arena and workspace. A trial's buffer was handed on to a
+  plan tensor and stayed live at its larger size, and a cold build allocated otherwise than a tuned one, so video
+  sessions failed to share their workspace on the first attempt and were built again. 1080p, internal 624 x 352:
+  peak tensors at the build 101.9 -> 49.4 MB in realtime, 267.3 -> 81.3 MB in video (265.6 -> 138.7 with cadence);
+  frames are unchanged.
+- At small internal sizes the autotuner splits convolutions over up to 8 workgroup layers (split-K) for occupancy,
+  2 to 4 times faster than one layer there; their f32 partial sums are most of the difference between tensors with
+  autotune and without (realtime fast, internal 624 x 352: 32.9 against 13.0 MB). ARCHITECTURE.md says so.
+- `flyhigh.h` says what the default 4 + 4 stream slots cost and that a host importing its own textures can open the
+  stream with 0 / 0; the interop docs say to import before the first D3D11 write (NVIDIA counts a texture written
+  before the import twice in the process's video memory) and before the warm-up (which then uses the imported slots).
+
+### Fixed
+
+- Static protection in video mode counted, in each pair session, only the pairs that session ran: with three
+  sessions a still overlay took three times as many frames to be protected as in realtime. The sessions now share one
+  set of counters (and one protection mask), and the ages equal realtime's pair for pair (a GPU test compares them
+  on both renders).
+
 ## [0.13.0] - 2026-12-09
 
 ### Added
