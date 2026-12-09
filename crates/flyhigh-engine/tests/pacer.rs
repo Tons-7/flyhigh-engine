@@ -901,6 +901,10 @@ fn shown_sources(trace: &Trace, opts: &PacerOptions) -> (Vec<u32>, f64, flyhigh_
             TraceEvent::ModeChange { t } => p.mode_change(t),
             TraceEvent::Reset { t } => p.reset(t),
             TraceEvent::Options { t, ref options } => p.set_options(t, options).unwrap(),
+            TraceEvent::PairReady { t } => {
+                let soon = p.pair_ready(t);
+                generate(&mut p, t, soon);
+            }
         }
     }
     (shown, longest, p.report())
@@ -1112,6 +1116,12 @@ fn source_waits(trace: &Trace, opts: &PacerOptions) -> Vec<(f64, f64)> {
             TraceEvent::ModeChange { t } => p.mode_change(t),
             TraceEvent::Reset { t } => p.reset(t),
             TraceEvent::Options { t, ref options } => p.set_options(t, options).unwrap(),
+            TraceEvent::PairReady { t } => {
+                for r in p.pair_ready(t) {
+                    outputs += 1;
+                    p.generated(t, r.id, Frame::Output(outputs));
+                }
+            }
         }
     }
     waits.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1323,4 +1333,73 @@ fn an_in_between_late_from_the_gpu_is_waited_for_while_the_next_frame_is_not_due
     eprintln!("after the start: {mids} in-betweens shown, {fallbacks} anchors shown instead; {waits} ticks waited");
     assert!(waits >= 170, "every in-between comes after its slot");
     assert!(mids >= 170 && fallbacks == 0, "and is shown a tick late rather than dropped");
+}
+
+#[test]
+fn the_tick_lock_does_not_let_an_even_stream_fall_behind() {
+    // a game held to its frame limit, shown on 240 Hz at x2: the entries come a little faster than every second tick
+    for fps in [62.0, 64.0] {
+        let opts = PacerOptions {
+            mode: RateMode::Factor(2),
+            low_latency: true,
+            mid_cost_seed_ms: 0.3,
+            pair_cost_seed_ms: 0.5,
+            ..PacerOptions::default()
+        };
+        let mut p = Pacer::new(&opts).unwrap();
+        let (tick, interval) = (1000.0 / 240.0, 1000.0 / fps);
+        let (mut next, mut outputs) = (0u32, 0u32);
+        let (mut arrivals, mut waits) = (std::collections::HashMap::new(), Vec::new());
+        for i in 0..(8000.0 / tick) as i64 {
+            let now = i as f64 * tick;
+            while 3.0 + next as f64 * interval <= now {
+                let at = 3.0 + next as f64 * interval;
+                let pts_ms = next as f64 * interval;
+                let f =
+                    SourceFrame { id: next % 64, pts_ms, kind: IntervalKind::Motion, motion: Some(8.0), skipped: 0 };
+                arrivals.insert(next % 64, at);
+                for r in p.source_frame(at, f) {
+                    outputs += 1;
+                    p.generated(at, r.id, Frame::Output(outputs));
+                }
+                next += 1;
+            }
+            let t = p.display_tick(now);
+            for r in t.generate {
+                outputs += 1;
+                p.generated(now, r.id, Frame::Output(outputs));
+            }
+            if let (Some(shown), true) = (t.present, now > 3000.0) {
+                if let (Frame::Source(id), false) = (shown.frame, shown.mid) {
+                    waits.push(now - arrivals[&id]);
+                }
+            }
+        }
+        let mean = waits.iter().sum::<f64>() / waits.len() as f64;
+        let worst = waits.iter().cloned().fold(0.0, f64::max);
+        eprintln!("{fps} fps x2 on 240 Hz: a source frame waits {mean:.1} ms for the screen (worst {worst:.1})");
+        assert!(waits.len() > 250, "{fps} fps: {} source frames shown", waits.len());
+        assert!(mean < 15.0, "{fps} fps: a source frame waits {mean:.1} ms for the screen");
+    }
+}
+
+#[test]
+fn pair_ready_starts_the_in_betweens_with_their_pair() {
+    use flyhigh_engine::pacer::trace::{replay_host, Compute};
+    // a 64 fps game at x2 on 240 Hz, its frames evened out by the host; the work charged as a mid-range GPU does it
+    let trace = recorded("game-capture-even-64fps-x2-low-latency");
+    let opts = trace.options.clone().expect("the host recorded its options");
+    assert!(opts.low_latency && !opts.lookahead);
+    let compute = Some(Compute { pair_ms: 0.3, mid_ms: 2.6 });
+    let at_tick = replay_host(&trace, &opts, compute, false).unwrap();
+    let at_pair = replay_host(&trace, &opts, compute, true).unwrap();
+    let (c, m) = (&at_pair.report.counters, &at_pair.mid_latency);
+    eprintln!(
+        "in-betweens {:.1} ms after their later frame with pair_ready, {:.1} at the next tick; {} of {} shown",
+        m.mean_ms, at_tick.mid_latency.mean_ms, c.presented_mids, c.requests
+    );
+    assert!(m.mean_ms < at_tick.mid_latency.mean_ms - 0.7, "generation starts with the pair");
+    assert_eq!(c.late_fallbacks, 0, "and every in-between is still shown");
+    assert!(c.presented_mids + 2 >= c.requests);
+    assert!(at_pair.latency.mean_ms <= at_tick.latency.mean_ms + 0.2, "the source frames are no later");
 }

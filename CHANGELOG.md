@@ -5,8 +5,22 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Added
+
+- `Pacer::pair_ready(now)` (C `fh_pacer_pair_ready`, C ABI 1.2; JavaScript `pairReady`, Python and C++ `pair_ready` /
+  `pairReady`): called after the push of a source frame, it returns the requests of the new pair that are due soon,
+  at once instead of with the next display tick, so their generation starts with the pair. Hosts that do not call it
+  keep getting them with the tick. Replayed with `low_latency` and the work charged (pair 0.3, frame 2.6 ms): a host's
+  recording of a 64 fps game at x2 shows its in-betweens 5.4 ms after their later source frame instead of 6.4 on an
+  evened-out stream, 5.6 instead of 5.8 on the raw capture; a desktop drag at x2 6.8 instead of 8.0, every one shown.
+  `flyhigh-dev replay --pair-ready` plays a recorded trace as such a host.
+
 ### Changed
 
+- A late in-between is waited for until the entry after it is due, no longer only until a tick before: ready on that
+  tick, it still goes first and the entry after it a tick later. The request deadline moves with it. A recorded
+  desktop drag at x2 with the work charged (pair 0.3, frame 2.6 ms) keeps all its in-betweens where 11 fell back to
+  their anchors.
 - `precise_motion` works with `fast_render`, which turned it off for no reason of its own. The fast render gives the
   same frames as the exact render with precise motion (within 0.01 dB), and with `linear_t` only the pair stage costs
   more: 1080p on an RTX 4090, pair 0.71 -> 1.49 ms, generated frame 0.056 ms either way. At x2, against the default
@@ -16,6 +30,13 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Fixed
 
+- The tick lock let an even stream fall behind. It holds a frame due n whole ticks after the last one until n ticks
+  have passed, for jitter at a tick boundary; entries due a little faster than that (64 fps at x2 on 240 Hz: 7.81 ms
+  against 8.33) were each held up to half a millisecond more, until the lag passed one tick plus 4 to 8 ms and one
+  went out early. Now the lock leaves alone entries due more than a tenth of a tick faster than n ticks, and lets
+  out any frame over half a tick late. A host's recording of an evened-out 64 fps game at x2: source frames reach the
+  screen 12.4 ms after they arrive instead of 20.6, in-betweens 6.4 ms after their later frame instead of 12.8;
+  62 fps at x2 on 240 Hz in a synthetic run 13.0 ms instead of 19.3.
 - The documentation of the request deadline (`deadline_ms`, `fh_pacer_request_deadline`) said it is always later
   than the request's `due_ms`. That holds for in-betweens; a re-time (video with lookahead) is worth it only until the
   source frame it replaces is shown, which can be earlier, and the deadline says so. The engine is unchanged.
