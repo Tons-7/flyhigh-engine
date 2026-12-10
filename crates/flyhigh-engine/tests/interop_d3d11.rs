@@ -1,5 +1,8 @@
 #![cfg(windows)]
-use flyhigh_engine::interop::{d3d11_import_supported, d3d11_shared_output, d3d11_shared_texture, SharedTexture};
+use flyhigh_engine::interop::{
+    d3d11_import_supported, d3d11_shared_output, d3d11_shared_texture, import_d3d11_fence_dx12, signal_dx12,
+    SharedTexture,
+};
 use flyhigh_engine::vulkan_interop::{import_d3d11_fence, signal};
 use flyhigh_engine::{Engine, EngineOptions, Model, Session, SessionOptions};
 use std::path::PathBuf;
@@ -180,20 +183,25 @@ impl D3d {
     }
 }
 
-/// A Vulkan engine that imports D3D11 textures and a D3D11 device on its GPU; None (the test skips) elsewhere.
-fn setup() -> Option<(Engine, D3d)> {
-    let engine = match Engine::new(&EngineOptions { backend: Some(wgpu::Backends::VULKAN), ..EngineOptions::default() })
-    {
+/// An engine on `backend` that imports D3D11 textures and a D3D11 device on its GPU; None (the test skips) elsewhere.
+/// DX12 falls back to WARP, the software adapter, where there is no GPU.
+fn setup(backend: wgpu::Backends) -> Option<(Engine, D3d)> {
+    let opts = EngineOptions { backend: Some(backend), ..EngineOptions::default() };
+    let engine = match Engine::new(&opts).or_else(|e| match backend {
+        wgpu::Backends::DX12 => Engine::new(&EngineOptions { adapter: Some("basic render".into()), ..opts.clone() }),
+        _ => Err(e),
+    }) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("skipped: no Vulkan engine ({e:#})");
+            eprintln!("skipped: no {backend:?} engine ({e:#})");
             return None;
         }
     };
     if !d3d11_import_supported(&engine) {
-        eprintln!("skipped: {} has no VK_KHR_external_memory_win32", engine.info().name);
+        eprintln!("skipped: {} cannot import D3D11 textures", engine.info().name);
         return None;
     }
+    eprintln!("engine on {} ({:?})", engine.info().name, engine.gpu().adapter.get_info().backend);
     let Some(d3d) = D3d::new(&engine.gpu().adapter.get_info()) else {
         eprintln!("skipped: no D3D11 device on {}", engine.info().name);
         return None;
@@ -205,10 +213,83 @@ fn model() -> Model {
     Model::from_dir(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("models")).unwrap()
 }
 
+/// The rgba8 bytes of an engine texture with `COPY_SRC`.
+fn read(engine: &Engine, tex: &wgpu::Texture) -> Vec<u8> {
+    let gpu = engine.gpu();
+    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(W * H * 4),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
+        },
+        tex.size(),
+    );
+    gpu.queue.submit([enc.finish()]);
+    buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let bytes = buf.slice(..).get_mapped_range().expect("mapped").to_vec();
+    bytes
+}
+
+/// The import alone, without the network: quick enough for the software adapter in CI.
+#[test]
+#[ignore]
+fn d3d11_textures_round_trip() {
+    round_trip(wgpu::Backends::VULKAN);
+}
+
+#[test]
+#[ignore]
+fn dx12_d3d11_textures_round_trip() {
+    round_trip(wgpu::Backends::DX12);
+}
+
+fn round_trip(backend: wgpu::Backends) {
+    let Some((engine, d3d)) = setup(backend) else { return };
+    let (_keep, in_handle) = d3d.shared(&frame(0.0));
+    // SAFETY: a live shared rgba8 texture of this size, kept alive by `_keep`
+    let input = unsafe { d3d11_shared_texture(&engine, in_handle, &SharedTexture::rgba8(W, H)) }.expect("import");
+    assert!(read(&engine, &input) == frame(0.0), "the engine reads an imported input as D3D11 wrote it");
+
+    let (out_tex, out_handle) = d3d.output();
+    let (fence, fence_handle) = d3d.fence();
+    // SAFETY: a live shared rgba8 texture of this size with unordered access, kept alive by `out_tex`
+    let output = unsafe { d3d11_shared_output(&engine, out_handle, &SharedTexture::rgba8(W, H)) }.expect("import");
+    let want = frame(8.0);
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) };
+    engine.gpu().queue.write_texture(output.as_image_copy(), &want, layout, output.size());
+    // SAFETY: a live shared fence of a D3D11 device on the engine's GPU, kept alive by `fence`
+    if backend == wgpu::Backends::DX12 {
+        let fence12 = unsafe { import_d3d11_fence_dx12(&engine, fence_handle) }.expect("import the fence");
+        signal_dx12(&engine, &fence12, 1).unwrap();
+    } else {
+        let semaphore = unsafe { import_d3d11_fence(&engine, fence_handle) }.expect("import the fence");
+        signal(&engine, &semaphore, 1).unwrap();
+    }
+    assert!(d3d.read_after(&out_tex, &fence, 1) == want, "D3D11 reads what the engine wrote, after the fence");
+}
+
 #[test]
 #[ignore]
 fn a_d3d11_texture_feeds_the_engine_without_a_copy() {
-    let Some((engine, d3d)) = setup() else { return };
+    feeds(wgpu::Backends::VULKAN);
+}
+
+#[test]
+#[ignore]
+fn dx12_a_d3d11_texture_feeds_the_engine_without_a_copy() {
+    feeds(wgpu::Backends::DX12);
+}
+
+fn feeds(backend: wgpu::Backends) {
+    let Some((engine, d3d)) = setup(backend) else { return };
     let (_keep_a, ha) = d3d.shared(&frame(0.0));
     let (_keep_b, hb) = d3d.shared(&frame(8.0));
     let desc = SharedTexture::rgba8(W, H);
@@ -241,7 +322,17 @@ fn a_d3d11_texture_feeds_the_engine_without_a_copy() {
 #[test]
 #[ignore]
 fn the_engine_writes_its_in_between_into_a_d3d11_texture() {
-    let Some((engine, d3d)) = setup() else { return };
+    writes(wgpu::Backends::VULKAN);
+}
+
+#[test]
+#[ignore]
+fn dx12_the_engine_writes_its_in_between_into_a_d3d11_texture() {
+    writes(wgpu::Backends::DX12);
+}
+
+fn writes(backend: wgpu::Backends) {
+    let Some((engine, d3d)) = setup(backend) else { return };
     let (out_tex, out_handle) = d3d.output();
     let (fence, fence_handle) = d3d.fence();
     let model = model();
@@ -253,12 +344,17 @@ fn the_engine_writes_its_in_between_into_a_d3d11_texture() {
     // SAFETY: a live shared rgba8 texture of this size with unordered access, kept alive by `out_tex`
     let tex = unsafe { d3d11_shared_output(&engine, out_handle, &SharedTexture::rgba8(W, H)) }.expect("import");
     let imported = s.add_output_texture(tex).unwrap();
-    // SAFETY: a live shared fence of a D3D11 device on the engine's GPU, kept alive by `fence`
-    let semaphore = unsafe { import_d3d11_fence(&engine, fence_handle) }.expect("import the fence");
     s.pair(a, b).unwrap();
     s.mid(0.5, own).unwrap();
     s.mid(0.5, imported).unwrap();
-    signal(&engine, &semaphore, 1).unwrap();
+    // SAFETY: a live shared fence of a D3D11 device on the engine's GPU, kept alive by `fence`
+    if backend == wgpu::Backends::DX12 {
+        let fence12 = unsafe { import_d3d11_fence_dx12(&engine, fence_handle) }.expect("import the fence");
+        signal_dx12(&engine, &fence12, 1).unwrap();
+    } else {
+        let semaphore = unsafe { import_d3d11_fence(&engine, fence_handle) }.expect("import the fence");
+        signal(&engine, &semaphore, 1).unwrap();
+    }
     let got = d3d.read_after(&out_tex, &fence, 1);
     let want = s.read_rgba(own).unwrap().block(engine.gpu()).unwrap();
     let differ = got.iter().zip(&want).filter(|(x, y)| x != y).count();
