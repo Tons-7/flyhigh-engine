@@ -356,7 +356,7 @@ fn a_session_without_refine_renders_at_the_frame_size() {
 // precise motion's coarse level has an odd plane at 1440 x 1080 (4:3 video at 1080p) and 2560 x 1080 (21:9)
 #[test]
 #[ignore]
-fn precise_motion_on_4_3_and_21_9_frames_lies_on_the_middle() {
+fn precise_motion_on_4_3_21_9_and_720p_frames_lies_on_the_middle() {
     let Some(e) = engine() else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     let frame = |w: u32, h: u32, dx: f32| -> Vec<u8> {
@@ -372,8 +372,16 @@ fn precise_motion_on_4_3_and_21_9_frames_lies_on_the_middle() {
         }
         v
     };
-    for (w, h) in [(1440u32, 1080u32), (2560, 1080)] {
-        let o = SessionOptions { precise_motion: PreciseMotion::On, ..SessionOptions::new(w, h) };
+    // 1280 x 720 runs at its own size, 720 lines on a coarse level of 360: neither a multiple of 32
+    let sizes = [(1440u32, 1080u32), (2560, 1080), (1280, 720), (1024, 768), (1280, 960), (1280, 1024)];
+    for ((w, h), fast) in sizes.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let o = SessionOptions {
+            precise_motion: PreciseMotion::On,
+            fast_render: fast,
+            linear_t: fast,
+            ..SessionOptions::new(w, h)
+        };
+        assert!(o.precise(), "{w} x {h}");
         let mut s = Session::new(&e, &m, &o).unwrap();
         let (a, b, out) = (s.add_input(), s.add_input(), s.add_output());
         s.write_rgba(a, &frame(w, h, 0.0)).unwrap();
@@ -382,6 +390,6 @@ fn precise_motion_on_4_3_and_21_9_frames_lies_on_the_middle() {
         s.mid(0.5, out).unwrap();
         let got = s.read_rgba(out).unwrap().block(e.gpu()).unwrap();
         let err = mae(&got, &frame(w, h, 6.0));
-        assert!(err < 0.5, "{w} x {h}: MAE to the true middle {err:.2}");
+        assert!(err < 0.5, "{w} x {h}, fast render {fast}: MAE to the true middle {err:.2}");
     }
 }
